@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import configparser
 import re
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 from .models import Evidence, Finding, FixProposal
 from .tools import ToolManager
@@ -21,34 +26,152 @@ class ProjectAnalyzer:
             names.add("Python / requirements.txt")
         if "setup.py" in self.files or "setup.cfg" in self.files:
             names.add("Python / setuptools")
-        if "pytest.ini" in self.files or "tests" in " ".join(self.files):
+        if any(
+            Path(name).name == "pytest.ini"
+            or "tests" in Path(name).parts
+            or Path(name).name.startswith("test_")
+            or Path(name).name.endswith("_test.py")
+            for name in self.files
+        ):
             names.add("pytest")
-        if any(name in {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"} for name in self.files):
+        if any(
+            Path(name).name in {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+            for name in self.files
+        ):
             names.add("Docker Compose")
         if "Dockerfile" in self.files:
             names.add("Docker")
         return sorted(names)
 
-    def metadata(self) -> dict:
-        metadata: dict = {"files": self.files[:100]}
+    def metadata(self) -> dict[str, object]:
+        config_names = {
+            "pyproject.toml", "setup.cfg", "pytest.ini", "tox.ini", ".env.example",
+            "compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+            "Dockerfile",
+        }
+        metadata: dict = {
+            "files": self.files[:100],
+            "configuration_files": [
+                name for name in self.files
+                if Path(name).name in config_names
+            ],
+        }
+        dependencies: set[str] = set()
         if "pyproject.toml" in self.files:
             try:
-                metadata["pyproject"] = tomllib.loads(self.tools.read_text("pyproject.toml"))
-            except (tomllib.TOMLDecodeError, Exception) as exc:
+                parsed = tomllib.loads(self.tools.read_text("pyproject.toml"))
+                project = parsed.get("project", {})
+                if not isinstance(project, dict):
+                    raise ValueError("[project] must be a TOML table")
+                project_dependencies = project.get("dependencies", [])
+                if not isinstance(project_dependencies, list) or any(
+                    not isinstance(item, str) for item in project_dependencies
+                ):
+                    raise ValueError("[project].dependencies must be an array of strings")
+                metadata["pyproject"] = {
+                    key: project[key]
+                    for key in ("name", "requires-python")
+                    if key in project
+                }
+                dependencies.update(self._dependency_names(project_dependencies))
+                tool_config = parsed.get("tool", {})
+                poetry = tool_config.get("poetry", {}) if isinstance(tool_config, dict) else {}
+                if isinstance(poetry, dict):
+                    poetry_dependencies = poetry.get("dependencies", {})
+                    if isinstance(poetry_dependencies, dict):
+                        dependencies.update(name for name in poetry_dependencies if name.lower() != "python")
+            except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeError) as exc:
                 metadata["pyproject_error"] = str(exc)
-        for name in ("requirements.txt", "compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"):
-            if name in self.files:
-                metadata[name] = self.tools.read_text(name)
+        requirement_files = [
+            name for name in self.files
+            if Path(name).name in {"requirements.txt", "requirements-dev.txt"}
+        ]
+        metadata["requirement_files"] = requirement_files
+        for name in requirement_files:
+            requirements = [
+                line.strip()
+                for line in self.tools.read_text(name).splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            metadata[name] = {"dependency_count": len(requirements)}
+            dependencies.update(self._dependency_names(requirements))
+
+        if "setup.cfg" in self.files:
+            try:
+                setup_config = configparser.ConfigParser(interpolation=None)
+                setup_config.read_string(self.tools.read_text("setup.cfg"))
+                requirements = setup_config.get("options", "install_requires", fallback="")
+                dependencies.update(self._dependency_names(requirements.splitlines()))
+                metadata["setup_cfg"] = {"dependency_count": len(requirements.splitlines())}
+            except (configparser.Error, OSError, UnicodeError) as exc:
+                metadata["setup_cfg_error"] = str(exc)
+
+        metadata["dependencies"] = sorted(dependencies)
         return metadata
+
+    def related_source_evidence(self, evidence: str) -> dict[str, str]:
+        excerpts: dict[str, str] = {}
+        for match in re.finditer(r"""File ["']([^"']+\.py)["'],\s*line\s+(\d+)""", evidence):
+            source_path = Path(match.group(1))
+            try:
+                if source_path.is_absolute():
+                    source_path = source_path.resolve().relative_to(self.tools.project_root)
+                relative = source_path.as_posix()
+                resolved = self.tools.resolve(relative)
+                if relative not in self.files or not resolved.is_file():
+                    continue
+                content = self.tools.read_text(relative, max_bytes=256_000)
+            except (OSError, ValueError, ToolError):
+                continue
+
+            lines = content.splitlines()
+            line_number = int(match.group(2))
+            start = max(1, line_number - 2)
+            end = min(len(lines), line_number + 2)
+            excerpts[relative] = "\n".join(
+                f"{number}: {lines[number - 1]}"
+                for number in range(start, end + 1)
+            )
+        return excerpts
+
+    @staticmethod
+    def _dependency_names(requirements: list[str]) -> list[str]:
+        names = []
+        for requirement in requirements:
+            match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", requirement)
+            if match:
+                names.append(match.group(1))
+        return sorted(set(names))
 
 
 class DiagnosticEngine:
-    def diagnose(self, tools: ToolManager, error_text: str, command_outputs: list[tuple[str, int, str, str]]) -> tuple[list[Finding], list[FixProposal]]:
+    def diagnose(
+        self,
+        tools: ToolManager,
+        error_text: str,
+        command_outputs: list[tuple[str, int, str, str]],
+        project_metadata: dict[str, object] | None = None,
+    ) -> tuple[list[Finding], list[FixProposal]]:
+        project_metadata = project_metadata or {}
         combined = error_text + "\n" + "\n".join(
             f"{command}\n{stdout}\n{stderr}" for command, _code, stdout, stderr in command_outputs
         )
         findings: list[Finding] = []
         proposals: list[FixProposal] = []
+
+        for name, error in (
+            ("pyproject.toml", project_metadata.get("pyproject_error")),
+            ("setup.cfg", project_metadata.get("setup_cfg_error")),
+        ):
+            if error:
+                findings.append(Finding(
+                    category="configuration",
+                    title=f"Invalid {name}",
+                    explanation=f"The project configuration in {name} could not be parsed.",
+                    evidence=(Evidence(name, str(error)),),
+                    confidence="confirmed",
+                    root_cause=f"{name} contains invalid syntax or structure.",
+                ))
 
         missing_modules = []
         for pattern in (
@@ -60,6 +183,18 @@ class DiagnosticEngine:
             missing_modules.extend(re.findall(pattern, combined))
         missing_modules = list(dict.fromkeys(missing_modules))
         for module in missing_modules:
+            import_name = module.split(".", 1)[0]
+            package = {
+                "yaml": "PyYAML",
+                "pil": "Pillow",
+                "cv2": "opencv-python",
+                "sklearn": "scikit-learn",
+            }.get(import_name.lower(), import_name.replace("_", "-"))
+            declared_packages = {
+                re.sub(r"[-_.]+", "-", name).lower()
+                for name in project_metadata.get("dependencies", [])
+            }
+            dependency_declared = re.sub(r"[-_.]+", "-", package).lower() in declared_packages
             evidence = Evidence("command/log output", f"No module named '{module}'")
             finding = Finding(
                 category="dependency",
@@ -67,11 +202,22 @@ class DiagnosticEngine:
                 explanation="Python could not import a module required by the project.",
                 evidence=(evidence,),
                 confidence="confirmed",
-                root_cause=f"The '{module}' package is not installed or is not declared for the project.",
+                root_cause=(
+                    f"The '{package}' dependency is declared but unavailable in the active Python environment."
+                    if dependency_declared
+                    else f"The '{package}' dependency is not declared for the project."
+                ),
             )
             findings.append(finding)
-            package = module.replace("_", "-")
-            if "requirements.txt" in tools.list_files():
+            if dependency_declared:
+                proposals.append(FixProposal(
+                    title=f"Install declared dependency {package}",
+                    description="Install the project's declared dependencies in the active environment.",
+                    file_path=None,
+                    rationale="The dependency manifest already declares the package; changing the manifest would not fix this environment.",
+                    safe_to_apply=False,
+                ))
+            elif "requirements.txt" in tools.list_files():
                 proposals.append(FixProposal(
                     title=f"Declare {package} in requirements.txt",
                     description=f"Append '{package}' to the project's requirements file.",
@@ -89,6 +235,21 @@ class DiagnosticEngine:
                     safe_to_apply=False,
                 ))
 
+        missing_executable = re.search(
+            r"Allowed executable ['\"]([^'\"]+)['\"] is not installed or not on PATH",
+            combined,
+        )
+        if missing_executable:
+            executable = missing_executable.group(1)
+            findings.append(Finding(
+                category="tooling",
+                title=f"Required command is unavailable: {executable}",
+                explanation="The explicitly requested diagnostic command could not be started.",
+                evidence=(Evidence("command output", missing_executable.group(0)),),
+                confidence="confirmed",
+                root_cause=f"'{executable}' is not installed or cannot be found through PATH.",
+            ))
+
         env_matches = list(dict.fromkeys(re.findall(
             r"(?:KeyError:\s*['\"]([^'\"]+)['\"]|Missing required environment variable[:\s]+([A-Za-z_][A-Za-z0-9_]*)|Environment variable ([A-Za-z_][A-Za-z0-9_]*) is (?:missing|not set))",
             combined,
@@ -105,21 +266,24 @@ class DiagnosticEngine:
                     confidence="confirmed",
                     root_cause=f"{name} is not set in the runtime environment.",
                 ))
-                if ".env.example" not in tools.list_files():
-                    proposals.append(FixProposal(
-                        title=f"Create .env.example with {name}",
-                        description="Create a secret-free example environment file.",
-                        file_path=".env.example",
-                        patch=f"{name}=<required>\n",
-                        safe_to_apply=True,
-                    ))
+                proposals.append(FixProposal(
+                    title=f"Document {name} in .env.example",
+                    description="Add a secret-free placeholder for the required environment variable.",
+                    file_path=".env.example",
+                    patch=f"{name}=<required>\n",
+                    safe_to_apply=True,
+                ))
 
+        docker_context = any(
+            Path(name).name in {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+            for name in tools.list_files()
+        ) or re.search(r"(?i)docker(?:\s+compose)?|container", combined)
         docker_patterns = (
-            r"(?i)(connection refused|could not translate host name|service .* failed to build|container .* is unhealthy|no such service)",
+            r"(?i)(connection refused|could not translate host name|service .* failed to build|container .* is unhealthy|no such service|cannot connect to the docker daemon|is the docker daemon running)",
             r"(?i)(dial tcp|host ['\"][^'\"]+['\"] is not available)",
         )
         for pattern in docker_patterns:
-            if re.search(pattern, combined):
+            if docker_context and re.search(pattern, combined):
                 evidence_text = re.findall(pattern, combined)[0]
                 findings.append(Finding(
                     category="docker",
@@ -147,7 +311,7 @@ class DiagnosticEngine:
             ))
 
         config_patterns = (
-            r"(?i)(could not parse|parse error|invalid yaml|yaml\.scanner|TOMLDecodeError)",
+            r"(?i)(could not parse|parse error|invalid yaml|yaml\.scanner|yaml:\s*line\s+\d+|did not find expected key|TOMLDecodeError)",
             r"(?i)(missing (?:required )?(?:key|configuration|setting)|configuration (?:error|invalid))",
         )
         for pattern in config_patterns:
@@ -163,7 +327,8 @@ class DiagnosticEngine:
                 ))
                 break
 
-        if not findings:
+        has_error_evidence = bool(error_text.strip()) or any(code != 0 for _command, code, _out, _err in command_outputs)
+        if not findings and has_error_evidence:
             findings.append(Finding(
                 category="unclassified",
                 title="No recognized root-cause signature",

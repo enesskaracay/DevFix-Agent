@@ -9,7 +9,9 @@ description = "A read-only-first AI agent for diagnosing and verifying developme
 requires-python = ">=3.10"
 readme = "README.md"
 license = { text = "MIT" }
-dependencies = []
+dependencies = [
+    "tomli>=2; python_version < '3.11'",
+]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
