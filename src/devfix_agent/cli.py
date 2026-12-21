@@ -5,8 +5,10 @@ import json
 import sys
 from pathlib import Path
 
+from .models import Report
 from .orchestrator import Agent
 from .providers import create_provider
+from .tools import ToolError, ToolManager, redact
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -15,7 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Analyze and safely diagnose development project failures.",
     )
     parser.add_argument("project", nargs="?", default=".", help="Project directory (default: current directory)")
-    parser.add_argument("--log", help="Read error text from a log file")
+    parser.add_argument("--log", help="Read a log file inside the selected project directory")
     parser.add_argument("--error", "--error-text", dest="error_text", default="", help="Direct error text")
     parser.add_argument("--command", action="append", default=[], help="Explicitly allowed command to run; repeatable")
     parser.add_argument("--fix", action="store_true", help="Enable scoped, safe fixes")
@@ -32,19 +34,17 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     project = str(Path(args.project).expanduser().resolve())
 
-    error_text = args.error_text
-    if args.log:
-        try:
-            error_text = Path(args.log).expanduser().read_text(encoding="utf-8", errors="replace") + "\n" + error_text
-        except OSError as exc:
-            print(f"Error: could not read log file: {exc}", file=sys.stderr)
-            return 2
-
     if args.attempts < 1:
         print("Error: --attempts must be at least 1", file=sys.stderr)
         return 2
+    if args.timeout < 1:
+        print("Error: --timeout must be at least 1 second", file=sys.stderr)
+        return 2
 
     try:
+        error_text = redact(args.error_text)
+        if args.log:
+            error_text = ToolManager(project).read_text(args.log) + "\n" + error_text
         provider = create_provider(args.provider, args.model, args.base_url)
         agent = Agent(
             project=project,
@@ -54,8 +54,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
         )
         report, provider_summary = agent.run(error_text=error_text, commands=args.command)
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (OSError, ToolError, ValueError) as exc:
+        print(f"Error: {redact(str(exc))}", file=sys.stderr)
         return 2
 
     if args.json:
@@ -67,14 +67,33 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if not report.unresolved else 1
 
 
-def format_report(report, provider_summary: str) -> str:
+def format_report(report: Report, provider_summary: str) -> str:
     lines = [
         "DevFix Agent Report",
         f"Project: {report.project}",
         f"Technologies: {', '.join(report.technologies) if report.technologies else 'unknown'}",
         "",
-        "Findings:",
+        "Project metadata:",
     ]
+    dependencies = report.project_metadata.get("dependencies", [])
+    config_files = report.project_metadata.get("configuration_files", [])
+    lines.append(f"- Dependencies: {', '.join(dependencies) if dependencies else 'none declared'}")
+    lines.append(f"- Configuration files: {', '.join(config_files) if config_files else 'none found'}")
+    lines.extend([
+        "",
+        "Related files:",
+    ])
+    if report.related_files:
+        lines.extend(f"- {path}" for path in report.related_files)
+    else:
+        lines.append("- None identified.")
+    for path, excerpt in report.related_file_evidence.items():
+        lines.append(f"  {path} excerpt:\n{excerpt}")
+
+    lines.extend([
+        "",
+        "Findings:",
+    ])
     if not report.findings:
         lines.append("- No findings.")
     for finding in report.findings:
@@ -90,6 +109,8 @@ def format_report(report, provider_summary: str) -> str:
         location = proposal.file_path or "no specific file"
         lines.append(f"- {proposal.title} ({location})")
         lines.append(f"  {proposal.description}")
+        if proposal.patch is not None:
+            lines.append(f"  Change preview: {proposal.patch.strip()}")
         if not proposal.safe_to_apply:
             lines.append("  Status: proposed; requires manual review")
 
@@ -110,10 +131,13 @@ def format_report(report, provider_summary: str) -> str:
 
     lines.extend(["", "Unresolved:"])
     if not report.unresolved:
-        lines.append("- None verified.")
+        lines.append("- None.")
     else:
         for item in report.unresolved:
             lines.append(f"- {item}")
+    if report.resolved_findings:
+        lines.extend(["", "Verified resolved:"])
+        lines.extend(f"- {title}" for title in report.resolved_findings)
 
     if provider_summary:
         lines.extend(["", "LLM summary:", provider_summary])

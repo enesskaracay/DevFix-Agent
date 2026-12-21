@@ -2,7 +2,7 @@
 
 ## 1. Foundation
 - Create the Python package, CLI entry point, configuration model, and project documentation.
-- Keep runtime dependencies at standard library plus `pyyaml` only if available.
+- Keep runtime dependencies minimal; use the `tomli` backport only on Python 3.10 for TOML metadata analysis.
 - Establish a branch and focused test suite before feature expansion.
 
 ## 2. Core Architecture

@@ -9,12 +9,12 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 
 ## Features
 
-- **Project analysis:** discovers Python metadata, dependencies, test configuration, Docker files, and relevant project files.
+- **Project analysis:** discovers Python metadata, declared dependencies, configuration files, Docker Compose manifests, traceback-related files, and redacted source excerpts around reported line numbers.
 - **Evidence-based diagnosis:** recognizes missing Python modules, missing environment variables, Docker connectivity failures, test failures, and configuration errors.
 - **Read-only by default:** file changes require explicit `--fix`.
 - **Scoped fixes:** updates `requirements.txt` or creates `.env.example`; unsafe or ambiguous changes remain proposals.
-- **Controlled tools:** commands use `shell=False`, an allowlist of executables, a timeout, and a project-root boundary.
-- **Bounded verification:** reruns supplied commands or pytest and stops after a configurable retry limit.
+- **Controlled tools:** commands use `shell=False`, diagnostic-only subcommands, a timeout, and project-root path checks.
+- **Bounded verification:** reruns the same explicitly supplied command (or discovered pytest suite in fix mode) and stops after a configurable retry limit.
 - **Provider-independent LLM layer:** deterministic offline provider, Ollama, and OpenAI-compatible HTTP APIs.
 - **Terminal and JSON reports:** plain text for people and structured JSON for automation.
 - **Secret redaction:** obvious API keys, passwords, secrets, tokens, and authorization values are redacted.
@@ -25,10 +25,11 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 |---|---|
 | Python 3.10+ | Target runtime for the first supported ecosystem and modern type syntax |
 | Standard library | No framework or database is needed for CLI orchestration |
+| `tomli` on Python 3.10 | Backport for reading project TOML; Python 3.11+ uses standard-library `tomllib` |
 | `urllib` | Small HTTP client for Ollama and OpenAI-compatible APIs |
 | `pytest` | Lightweight unit, integration, and CLI testing |
 | `setuptools` | Straightforward package and console-script installation |
-| GitHub Actions | Free, repeatable test automation for Linux/Python |
+| GitHub Actions | Repeatable test automation across supported operating systems and Python versions |
 
 The provider, diagnostics, tools, orchestration, and CLI are separate modules so providers and diagnostics can be replaced or extended independently.
 
@@ -49,15 +50,15 @@ log / command ->|  argument/report  |
                 | Diagnose ->       |
                 | Fix -> Verify ->  |
                 | Report            |
-                +----+----+----+----+
-                     |    |    |
-          project     |    |    |  LLM summary
-          metadata    v    v    v
-                +------+ +------+ +----------------+
-                |Tools | |Diag  | |LLM providers   |
-                |scope | |engine| |Deterministic   |
-                |exec  | |rules | |Ollama / OpenAI |
-                +------+ +------+ +----------------+
+              +----+----+----+----+----+
+                   |    |    |    |    |
+            files  |    |    |    |    | optional narrative
+                   v    v    v    v    v
+             +------+ +------+ +------+ +----------------+
+             |Tools | |Diag  | |Verify| |LLM providers   |
+             |scope | |rules | |runner| |Deterministic   |
+             |exec  | |      | |      | |Ollama / OpenAI |
+             +------+ +------+ +------+ +----------------+
 ```
 
 ### Component Responsibilities
@@ -67,7 +68,10 @@ log / command ->|  argument/report  |
 - **Project analyzer:** identifies languages and project metadata.
 - **Diagnostics:** turns command/log evidence into structured findings and proposals.
 - **Tool manager:** confines paths and commands to the project root.
+- **Verifier:** reruns bounded commands and only resolves findings whose matching failure signature disappears.
 - **Providers:** produce optional narratives from collected evidence; they never generate or execute commands.
+
+The TOML compatibility package is installed conditionally only for Python 3.10. The command runner is deliberately narrower than a general shell: it does not support shell operators, inline Python, arbitrary scripts, dependency installation, or mutating Docker Compose commands.
 
 ## Installation
 
@@ -106,16 +110,23 @@ devfix /path/to/project \
   --error "ModuleNotFoundError: No module named 'yaml'"
 ```
 
-Analyze a log file:
+Analyze a log file located inside the selected project directory (the path is relative to that directory):
 
 ```bash
 devfix /path/to/project --log ./error.log
 ```
 
-Run an explicit diagnostic command, also in read-only mode:
+Run an explicit, allowlisted diagnostic command, also in read-only mode:
 
 ```bash
 devfix /path/to/project --command "python -m pytest"
+```
+
+Docker Compose diagnostics can use read-only commands:
+
+```bash
+devfix /path/to/project --command "docker compose config --quiet"
+devfix /path/to/project --command "docker compose ps"
 ```
 
 Repeat commands and run bounded verification after a fix:
@@ -141,6 +152,10 @@ devfix /path/to/project --log ./error.log --json
 - create or append a required name to `.env.example`.
 
 It does not install dependencies, delete files, overwrite existing source files, or apply pyproject changes. Those changes remain proposals for manual review.
+
+Each proposal displays a change preview. A passing command only resolves a finding when that same command previously failed with matching diagnostic evidence and the failure signature is absent on rerun. A successful but unrelated test run does not resolve a supplied log error. Failed verification output is analyzed again using the updated project metadata; any alternative change is presented for review rather than applied automatically. When no relevant verification command is available, the report leaves the finding unresolved.
+
+**Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
 
 ## LLM Integration
 
@@ -196,20 +211,20 @@ python -m pytest
 
 The suite uses a deterministic provider and temporary projects. It requires no paid API key or external service.
 
-Current test categories include:
+The example projects under `examples/` are exercised by the integration tests. In particular, the dependency fix example demonstrates that a passing test after a manifest edit is **not** reported as proof that an unavailable package is installed. Coverage includes:
 
 - project-root and executable allowlist enforcement;
-- secret redaction;
 - missing dependencies;
 - missing environment variables;
+- malformed `pyproject.toml` configuration;
 - Docker connectivity signatures;
 - failing tests;
 - read-only behavior;
-- scoped requirement fixes;
+- scoped requirement and `.env.example` fixes;
 - unresolved-failure reporting;
-- JSON CLI behavior.
+- deterministic-provider end-to-end CLI behavior.
 
-GitHub Actions runs the suite on Python 3.10, 3.11, and 3.12 for every push and pull request.
+GitHub Actions runs the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request.
 
 ## Real Usage Example
 
@@ -219,7 +234,7 @@ Missing package:
 $ devfix ./my-api --error "ModuleNotFoundError: No module named 'yaml'"
 DevFix Agent Report
 - [confirmed] Missing Python module: yaml
-  Cause: The 'yaml' package is not installed or is not declared for the project.
+  Cause: The 'PyYAML' dependency is not declared for the project.
   Evidence (command/log output): No module named 'yaml'
 - Proposed fix: Declare yaml in requirements.txt
 ```
@@ -238,10 +253,12 @@ The agent will report Docker as the category and include the relevant connection
 
 - First-release diagnostics prioritize Python projects and Docker Compose.
 - Fixes are intentionally limited to low-risk dependency declarations and environment templates.
-- The built-in engine uses signatures; it does not infer every project-specific cause.
+- The built-in engine uses signatures and parses Python project TOML; it does not infer every project-specific cause.
 - Docker daemon availability and containers are not emulated by tests.
-- The agent cannot verify a fix unless a relevant allowed command is supplied or pytest is discoverable.
+- Compose connectivity is diagnosed from provided logs or output; the agent does not start or mutate containers.
+- The agent cannot verify a fix unless a relevant allowed command is supplied or pytest is discoverable in fix mode.
 - An unresolved, unrecognized, or unverified failure is not reported as resolved.
+- The command runner is not an operating-system sandbox; test code inherits the invoking user's filesystem and process permissions.
 - JavaScript, Java, Go, and framework-specific analysis can be added as separate diagnostic providers later.
 
 ## Contributing

@@ -44,12 +44,16 @@ class Verification:
 class Report:
     project: str
     technologies: list[str] = field(default_factory=list)
+    project_metadata: dict[str, object] = field(default_factory=dict)
+    related_files: list[str] = field(default_factory=list)
+    related_file_evidence: dict[str, str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     proposals: list[FixProposal] = field(default_factory=list)
     fixes_applied: list[str] = field(default_factory=list)
     verifications: list[Verification] = field(default_factory=list)
+    resolved_findings: list[str] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
