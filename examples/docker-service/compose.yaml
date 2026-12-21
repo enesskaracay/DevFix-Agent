@@ -1,0 +1,11 @@
+services:
+  api:
+    image: python:3.12-slim
+    command: python -m http.server 8000
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: example-only
