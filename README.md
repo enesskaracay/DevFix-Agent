@@ -169,7 +169,7 @@ $env:GEMINI_API_KEY = "your-key"
 devfix .\my-project --error "ModuleNotFoundError: No module named 'yaml'"
 ```
 
-The default model is `gemini-2.5-flash`. Choose another available model or key variable with `--model` and `--api-key-env`. Model access and quotas depend on the account and may be unavailable; missing credentials, quota errors, and provider failures are reported as failures, not as successful AI investigations.
+The default model is `gemini-3.5-flash-lite`, a current model identifier in Google's Gen AI SDK model list and the model identifier used in the reported Windows API test. Gemini thought signatures returned with tool calls are carried unchanged into the next model request. Override the model with `--model` to select one available to your project. Google account, project, region, API version, and rollout policies affect availability; neither access nor free quota is guaranteed. Missing credentials, quota errors, and provider failures are reported as failures, not as successful AI investigations. See Google's [Gen AI SDK model identifiers](https://github.com/googleapis/python-genai/blob/main/google/genai/_gaos/types/interactions/model.py).
 
 ### Ollama (local model)
 

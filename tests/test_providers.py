@@ -5,6 +5,7 @@ import pytest
 
 from devfix_agent.agent_tools import AgentToolbox
 from devfix_agent.models import ConversationMessage, ToolCall
+from devfix_agent.orchestrator import Agent
 from devfix_agent.providers import (
     GeminiProvider,
     OllamaProvider,
@@ -128,6 +129,19 @@ def test_openai_default_model_is_provider_appropriate(monkeypatch):
     provider = create_provider("openai", None, None, api_key_env="TEST_OPENAI_KEY")
     assert isinstance(provider, OpenAICompatibleProvider)
     assert provider.model == "gpt-4o-mini"
+
+
+def test_gemini_default_model_is_current_configurable_identifier(monkeypatch):
+    monkeypatch.setenv("TEST_GEMINI_KEY", "test-key")
+    provider = create_provider("gemini", None, None, api_key_env="TEST_GEMINI_KEY")
+    assert isinstance(provider, GeminiProvider)
+    assert provider.model == "gemini-3.5-flash-lite"
+    assert create_provider(
+        "gemini",
+        "gemini-custom-model",
+        None,
+        api_key_env="TEST_GEMINI_KEY",
+    ).model == "gemini-custom-model"
 
 
 def test_gemini_uses_function_calling_api_and_environment_key(monkeypatch):
@@ -290,6 +304,55 @@ def test_gemini_groups_multiple_function_results_into_one_user_turn(monkeypatch)
     assert len(contents) == 2
     assert contents[1]["role"] == "user"
     assert [part["functionResponse"]["response"]["result"] for part in contents[1]["parts"]] == ["A", "B"]
+
+
+def test_gemini_agent_preserves_each_thought_signature_across_tool_turns(tmp_path, monkeypatch):
+    (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    signatures = ["opaque-signature-from-first-turn", "second-signature-is-also-exact"]
+    responses = iter([
+        {"candidates": [{
+            "content": {"role": "model", "parts": [{
+                "functionCall": {"name": "inspect_project", "args": {}},
+                "thoughtSignature": signatures[0],
+            }]},
+        }]},
+        {"candidates": [{
+            "content": {"role": "model", "parts": [{
+                "functionCall": {"name": "read_file", "args": {"path": "requirements.txt"}},
+                "thoughtSignature": signatures[1],
+            }]},
+        }]},
+        {"candidates": [{
+            "content": {"role": "model", "parts": [{"text": "The dependency is missing."}]},
+        }]},
+    ])
+    request_bodies = []
+
+    def fake_urlopen(request, timeout):
+        request_bodies.append(json.loads(request.data))
+        return FakeResponse(next(responses))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    report, _ = Agent(
+        str(tmp_path),
+        GeminiProvider(api_key="test-key"),
+        max_steps=3,
+    ).run(error_text="ModuleNotFoundError: No module named 'yaml'")
+
+    assert report.agent_status == "completed"
+    assert [tool.name for tool in report.tool_uses] == ["inspect_project", "read_file"]
+    assert len(request_bodies) == 3
+    for request_index, expected_signature in enumerate(signatures, start=1):
+        echoed_call_parts = [
+            part
+            for content in request_bodies[request_index]["contents"]
+            for part in content.get("parts", [])
+            if "functionCall" in part
+        ]
+        assert echoed_call_parts[request_index - 1]["thoughtSignature"] == expected_signature
+        assert echoed_call_parts[request_index - 1]["functionCall"]["name"] == (
+            "inspect_project" if request_index == 1 else "read_file"
+        )
 
 
 def test_gemini_quota_error_is_reported_without_key_leak(monkeypatch):

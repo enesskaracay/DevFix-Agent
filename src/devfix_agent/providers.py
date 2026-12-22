@@ -53,7 +53,7 @@ class DeterministicProvider(LLMProvider):
 class GeminiProvider(LLMProvider):
     def __init__(
         self,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         api_key: str | None = None,
         api_key_env: str = "GEMINI_API_KEY",
         base_url: str = "https://generativelanguage.googleapis.com",
@@ -112,7 +112,15 @@ class GeminiProvider(LLMProvider):
                 arguments = function_call.get("args", {})
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     raise ProviderError("Gemini returned a malformed function call.")
-                calls.append(ToolCall(name=name, arguments=arguments, call_id=f"gemini-{index}"))
+                thought_signature = part.get("thoughtSignature")
+                if thought_signature is not None and not isinstance(thought_signature, str):
+                    raise ProviderError("Gemini returned a malformed thought signature.")
+                calls.append(ToolCall(
+                    name=name,
+                    arguments=arguments,
+                    call_id=f"gemini-{index}",
+                    thought_signature=thought_signature,
+                ))
             return AgentTurn(text="\n".join(text_parts), tool_calls=tuple(calls))
         except (AttributeError, TypeError, KeyError) as exc:
             raise ProviderError("Gemini returned a malformed response.") from exc
@@ -326,9 +334,13 @@ def _to_gemini_contents(
             parts = []
             if message.content:
                 parts.append({"text": message.content})
-            parts.extend({
-                "functionCall": {"name": call.name, "args": call.arguments}
-            } for call in message.tool_calls)
+            for call in message.tool_calls:
+                part: dict[str, Any] = {
+                    "functionCall": {"name": call.name, "args": call.arguments},
+                }
+                if call.thought_signature is not None:
+                    part["thoughtSignature"] = call.thought_signature
+                parts.append(part)
             contents.append({"role": "model", "parts": parts})
             continue
         contents.append({
@@ -419,7 +431,7 @@ def create_provider(
         return DeterministicProvider()
     if name == "gemini":
         return GeminiProvider(
-            model=model or "gemini-2.5-flash",
+            model=model or "gemini-3.5-flash-lite",
             api_key_env=api_key_env or "GEMINI_API_KEY",
             base_url=base_url or "https://generativelanguage.googleapis.com",
         )
