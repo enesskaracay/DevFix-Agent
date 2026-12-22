@@ -28,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fix", action="store_true", help="Enable scoped, safe fixes")
     parser.add_argument("--attempts", type=int, default=2, help="Maximum verification attempts (default: 2)")
     parser.add_argument("--timeout", type=int, default=60, help="Command timeout in seconds")
+    parser.add_argument(
+        "--python",
+        dest="python_executable",
+        help="Python interpreter for python/pytest/pip checks (default: DevFix's current interpreter; relative paths resolve from the project)",
+    )
     parser.add_argument("--provider", choices=["gemini", "ollama", "openai", "openai-compatible", "deterministic"], default="gemini")
     parser.add_argument("--model", help="LLM model name; defaults to the selected provider's current default")
     parser.add_argument("--base-url", help="Provider base URL")
@@ -74,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             max_steps=args.max_steps,
             agent_timeout=args.agent_timeout,
+            python_executable=args.python_executable,
         )
         report, provider_summary = agent.run(error_text=error_text, commands=args.command)
     except (OSError, ToolError, ValueError, ProviderError) as exc:
@@ -105,9 +111,10 @@ def format_report(report: Report, provider_summary: str) -> str:
     config_files = report.project_metadata.get("configuration_files", [])
     lines.append(f"- Dependencies: {', '.join(dependencies) if dependencies else 'none declared'}")
     lines.append(f"- Configuration files: {', '.join(config_files) if config_files else 'none found'}")
+    lines.append(f"- Python interpreter: {report.project_metadata.get('python_executable', 'unknown')}")
     lines.extend([
         "",
-        "AI investigation:",
+        "AI investigation (model narrative; not independently verified):",
         report.agent_summary or "- No model diagnosis available.",
         "",
         "Tool activity:",

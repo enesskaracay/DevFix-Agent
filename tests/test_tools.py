@@ -46,6 +46,41 @@ def test_windows_command_parsing_preserves_backslashes_and_unquotes_paths():
     assert parts == ["python", "-m", "pytest", "tests\\my test.py", "tests\\test_app.py"]
 
 
+def test_python_commands_use_explicit_interpreter_not_path_lookup(tmp_path):
+    interpreter = tmp_path / "project-env" / "python.exe"
+    interpreter.parent.mkdir()
+    interpreter.write_text("", encoding="utf-8")
+    calls = []
+
+    def fake_run(arguments, **kwargs):
+        calls.append((arguments, kwargs))
+        return type("Process", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    with patch("devfix_agent.tools.subprocess.run", side_effect=fake_run):
+        tools = ToolManager(tmp_path, python_executable="project-env/python.exe")
+        assert tools.run("python -m pytest")[0] == 0
+        assert tools.run("pytest")[0] == 0
+        assert tools.run("pip check")[0] == 0
+
+    expected = str(interpreter.resolve())
+    assert calls[0][0] == [expected, "-m", "pytest"]
+    assert calls[1][0] == [expected, "-m", "pytest"]
+    assert calls[2][0] == [expected, "-m", "pip", "check"]
+    assert all(call[1]["shell"] is False for call in calls)
+
+
+def test_default_python_interpreter_is_devfix_process_interpreter(tmp_path):
+    import sys
+
+    tools = ToolManager(tmp_path)
+    assert tools.python_executable == Path(sys.executable).absolute()
+
+
+def test_missing_explicit_python_interpreter_is_rejected(tmp_path):
+    with pytest.raises(ToolError, match="Python interpreter was not found"):
+        ToolManager(tmp_path, python_executable="missing-env/python.exe")
+
+
 
 def test_missing_allowed_executable_is_reported_clearly(tmp_path):
     tools = ToolManager(tmp_path)

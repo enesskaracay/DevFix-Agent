@@ -11,13 +11,27 @@ def test_readonly_does_not_write(tmp_path):
     assert not report.fixes_applied
 
 
-def test_fix_adds_missing_requirement(tmp_path):
+def test_fix_adds_missing_requirement_without_claiming_installation(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("import yaml\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, _command: (
+            1,
+            "",
+            f'Traceback: File "{tmp_path / "app.py"}", line 1, in <module>\n'
+            "ModuleNotFoundError: No module named 'yaml'",
+        ),
+    )
     agent = Agent(str(tmp_path), DeterministicProvider(), fix_mode=True, max_attempts=1)
-    report, _ = agent.run(error_text="ModuleNotFoundError: No module named 'yaml'")
+    report, _ = agent.run(commands=["python -m pytest"])
     requirements = (tmp_path / "requirements.txt").read_text(encoding="utf-8")
     assert "PyYAML" in requirements
     assert report.fixes_applied
+    assert report.verifications and not report.verifications[-1].resolved
+    assert report.unresolved
+    assert any("not installed automatically" in item for item in report.limitations)
 
 
 def test_unresolved_failure_is_reported(tmp_path):
@@ -61,10 +75,16 @@ def test_unrelated_success_does_not_resolve_error_text(tmp_path, monkeypatch):
 
 def test_failed_verification_reinvestigates_with_updated_project_metadata(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("import yaml\n", encoding="utf-8")
     monkeypatch.setattr(
         ToolManager,
         "run",
-        lambda _tools, _command: (1, "", "ModuleNotFoundError: No module named 'yaml'"),
+        lambda _tools, _command: (
+            1,
+            "",
+            f'Traceback: File "{tmp_path / "app.py"}", line 1, in <module>\n'
+            "ModuleNotFoundError: No module named 'yaml'",
+        ),
     )
     report, _ = Agent(
         str(tmp_path),
@@ -72,7 +92,10 @@ def test_failed_verification_reinvestigates_with_updated_project_metadata(tmp_pa
         fix_mode=True,
         max_attempts=1,
     ).run(
-        error_text="ModuleNotFoundError: No module named 'yaml'",
+        error_text=(
+            f'Traceback: File "{tmp_path / "app.py"}", line 1, in <module>\n'
+            "ModuleNotFoundError: No module named 'yaml'"
+        ),
         commands=["python -m pytest"],
     )
     finding = next(item for item in report.findings if item.category == "dependency")

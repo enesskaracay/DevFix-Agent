@@ -19,23 +19,41 @@ class ScriptedLiveProvider(LLMProvider):
         return "summary"
 
 
-def test_live_agent_calls_tools_and_evaluates_results_before_next_tool(tmp_path):
+def test_live_agent_calls_tools_and_evaluates_results_before_next_tool(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("import yaml\n", encoding="utf-8")
+    from devfix_agent.tools import ToolManager
+
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, _command: (
+            1,
+            "",
+            f'Traceback: File "{tmp_path / "app.py"}", line 1, in <module>\n'
+            "ModuleNotFoundError: No module named 'yaml'",
+        ),
+    )
     provider = ScriptedLiveProvider([
         AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(tool_calls=(ToolCall("run_check", {"command": "python -m pytest"}),)),
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
         AgentTurn(tool_calls=(ToolCall("read_file", {"path": "requirements.txt"}),)),
         AgentTurn(text="The error indicates PyYAML is missing; requirements.txt does not declare it."),
     ])
-    report, _ = Agent(str(tmp_path), provider, max_steps=3).run(
+    report, _ = Agent(str(tmp_path), provider, max_steps=4).run(
         error_text="ModuleNotFoundError: No module named 'yaml'",
+        commands=["python -m pytest"],
     )
     assert report.agent_status == "completed"
     assert report.ai_agent_used
-    assert [item.name for item in report.tool_uses] == ["inspect_project", "read_file"]
-    second_history = provider.histories[1][0]
+    assert [item.name for item in report.tool_uses] == [
+        "inspect_project", "run_check", "read_file", "read_file",
+    ]
+    second_history = provider.histories[2][0]
     assert second_history[-1].role == "tool"
-    assert "requirements.txt" in second_history[-1].content
-    final_history = provider.histories[2][0]
+    assert "exit_code" in second_history[-1].content
+    final_history = provider.histories[4][0]
     assert "pytest" in final_history[-1].content
     assert "PyYAML" in report.agent_summary
     assert any(proposal.file_path == "requirements.txt" for proposal in report.proposals)
@@ -57,6 +75,25 @@ def test_live_model_fix_proposal_is_visible_but_never_applied(tmp_path):
     ai_proposal = next(item for item in report.proposals if item.file_path == "app.py")
     assert not ai_proposal.safe_to_apply
     assert report.tool_uses[1].result.find("proposal_recorded_not_applied") >= 0
+
+
+def test_model_reading_an_explicit_module_error_raise_does_not_confirm_missing_package(tmp_path):
+    (tmp_path / "test_example.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'yaml'\")\n",
+        encoding="utf-8",
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "test_example.py"}),)),
+        AgentTurn(text="PyYAML is confirmed missing."),
+    ])
+    report, _ = Agent(str(tmp_path), provider).run(
+        error_text="ModuleNotFoundError: No module named 'yaml'",
+    )
+    finding = next(item for item in report.findings if item.category == "dependency")
+    assert finding.confidence == "hypothesis"
+    assert finding.title == "Unverified Python module error: yaml"
+    assert "explicitly raises" in finding.explanation
+    assert not report.proposals
 
 
 def test_provider_unavailability_is_not_reported_as_an_ai_agent(tmp_path):

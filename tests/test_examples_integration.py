@@ -1,3 +1,5 @@
+import os
+import venv
 from pathlib import Path
 
 from devfix_agent.diagnostics import DiagnosticEngine, ProjectAnalyzer
@@ -8,16 +10,17 @@ from devfix_agent.tools import ToolManager
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
-def test_missing_dependency_example_proposes_distribution_name():
+def test_missing_dependency_example_needs_runtime_failure_evidence():
     tools = ToolManager(EXAMPLES / "python-missing-dependency")
     findings, proposals = DiagnosticEngine().diagnose(
         tools,
         "ModuleNotFoundError: No module named 'yaml'",
         [],
         ProjectAnalyzer(tools).metadata(),
+        source_evidence={"app.py": "1: import yaml"},
     )
-    assert any(f.category == "dependency" for f in findings)
-    assert proposals[0].patch == "\nPyYAML\n"
+    assert any(f.category == "dependency" and f.confidence == "hypothesis" for f in findings)
+    assert not proposals
 
 
 def test_invalid_configuration_example_is_reported():
@@ -49,19 +52,60 @@ def test_failing_test_example_is_investigated():
     assert any(f.category == "test" for f in findings)
 
 
-def test_applied_fix_is_verified_without_overclaiming_resolution(tmp_path):
+def test_successful_unrelated_check_does_not_fix_or_resolve_a_module_error_log(tmp_path, monkeypatch):
     example = EXAMPLES / "dependency-fix-verification"
     for path in example.iterdir():
         (tmp_path / path.name).write_bytes(path.read_bytes())
+    app_file = tmp_path / "app.py"
+    app_file.write_text("import yaml\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, _command: (0, "1 passed", ""),
+    )
     agent = Agent(str(tmp_path), DeterministicProvider(), fix_mode=True, max_attempts=1)
     report, _ = agent.run(
-        error_text="ModuleNotFoundError: No module named 'yaml'",
+        error_text=(
+            f'Traceback: File "{app_file}", line 1, in <module>\n'
+            "ModuleNotFoundError: No module named 'yaml'"
+        ),
         commands=["python -m pytest"],
     )
-    assert "PyYAML" in (tmp_path / "requirements.txt").read_text(encoding="utf-8")
-    assert report.fixes_applied
+    assert "PyYAML" not in (tmp_path / "requirements.txt").read_text(encoding="utf-8")
+    assert not report.fixes_applied
     assert report.verifications[-1].resolved
-    assert "Missing Python module: yaml" in report.unresolved[0]
+    assert "Unverified Python module error: yaml" in report.unresolved[0]
+    assert not report.resolved_findings
+
+
+def test_real_missing_dependency_fix_remains_unverified_until_installed(tmp_path):
+    example = EXAMPLES / "python-real-missing-dependency"
+    for path in example.iterdir():
+        (tmp_path / path.name).write_bytes(path.read_bytes())
+    environment = tmp_path / ".venv"
+    venv.EnvBuilder(with_pip=False).create(environment)
+    python_executable = (
+        environment / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else environment / "bin" / "python"
+    )
+    report, _ = Agent(
+        str(tmp_path),
+        DeterministicProvider(),
+        fix_mode=True,
+        max_attempts=1,
+        python_executable=str(python_executable),
+    ).run(commands=["python -m unittest"])
+
+    requirements = (tmp_path / "requirements.txt").read_text(encoding="utf-8")
+    assert "PyYAML" in requirements
+    assert report.fixes_applied
+    assert report.verifications
+    assert not report.verifications[-1].resolved
+    assert not report.resolved_findings
+    assert report.unresolved
+    assert any("not installed automatically" in item for item in report.limitations)
+    assert report.project_metadata["python_executable"] == str(python_executable.absolute())
 
 
 def test_unresolved_failure_example_remains_unresolved():

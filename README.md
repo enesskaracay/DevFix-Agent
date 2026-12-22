@@ -14,6 +14,7 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 - **Read-only by default:** file changes require explicit `--fix`.
 - **Scoped fixes:** updates `requirements.txt` or creates `.env.example`; unsafe or ambiguous changes remain proposals.
 - **Controlled tools:** the live model can inspect project metadata, list/search/read project files, inspect Compose configuration, run only an exact command supplied by the user, and record a non-applying fix proposal. Commands use `shell=False`, diagnostic-only subcommands, timeouts, and project-root path checks.
+- **Explicit Python environment:** Python, pytest, and pip checks run through DevFix's current interpreter by default; `--python` selects a project interpreter explicitly.
 - **Bounded verification:** reruns the same explicitly supplied command (or discovered pytest suite in fix mode) and stops after a configurable retry limit.
 - **Provider-independent tool-calling layer:** Gemini is the default live agent; Ollama and OpenAI-compatible endpoints also support tool calling. Deterministic mode remains available for offline, rules-only analysis and tests.
 - **Terminal and JSON reports:** plain text for people and structured JSON for automation.
@@ -111,6 +112,22 @@ Run an explicit, allowlisted diagnostic command, also in read-only mode:
 devfix /path/to/project --command "python -m pytest" --provider deterministic
 ```
 
+Python commands use the interpreter running DevFix by default; DevFix does not guess which environment belongs to the inspected project. Select the target project's interpreter explicitly when needed. Relative `--python` paths resolve from the selected project root:
+
+```powershell
+devfix $demo --python .venv\Scripts\python.exe `
+  --command "python -m pytest" `
+  --provider deterministic
+```
+
+```bash
+devfix ./demo --python .venv/bin/python \
+  --command "python -m pytest" \
+  --provider deterministic
+```
+
+The configured interpreter is invoked by its full path, avoiding platform-dependent lookup of a bare `python` name. `pytest` and `pip check` commands are also routed through that interpreter.
+
 Docker Compose diagnostics can use read-only commands:
 
 ```bash
@@ -144,6 +161,8 @@ devfix /path/to/project --log ./error.log --json --provider deterministic
 It does not install dependencies, delete files, overwrite existing source files, or apply pyproject changes. Those changes remain proposals for manual review.
 
 Each proposal displays a change preview. A passing command only resolves a finding when that same command previously failed with matching diagnostic evidence and the failure signature is absent on rerun. A successful but unrelated test run does not resolve a supplied log error. Failed verification output is analyzed again using the updated project metadata; any alternative change is presented for review rather than applied automatically. When no relevant verification command is available, the report leaves the finding unresolved.
+
+A `ModuleNotFoundError` string alone is not proof that a dependency is absent. DevFix requires a failing approved command and a matching import statement in traceback source before confirming this diagnosis or automatically editing `requirements.txt`. If project source explicitly raises `ModuleNotFoundError`, or the required evidence is unavailable, the report labels the cause as a hypothesis and does not apply a dependency fix. A manifest edit does not install the package: install dependencies into the selected interpreter yourself, then rerun the failing check. Until that rerun passes, DevFix leaves the failure unresolved.
 
 **Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
 
@@ -228,6 +247,8 @@ The example projects under `examples/` are exercised by the integration tests. I
 - failing tests;
 - read-only behavior;
 - scoped requirement and `.env.example` fixes;
+- isolated real missing-dependency example with limited manifest fix and expected failed re-verification until installation;
+- selected-interpreter routing and explicit source raises not being treated as confirmed missing packages;
 - unresolved-failure reporting;
 - deterministic-provider end-to-end CLI behavior, including an installed CLI subprocess;
 - model tool selection, tool-result follow-up, malformed/unavailable model responses, and investigation limits;
@@ -243,10 +264,24 @@ Missing package, deterministic local example:
 ```text
 $ devfix ./my-api --provider deterministic --error "ModuleNotFoundError: No module named 'yaml'"
 DevFix Agent Report
-- [confirmed] Missing Python module: yaml
-  Cause: The 'PyYAML' dependency is not declared for the project.
+- [hypothesis] Unverified Python module error: yaml
+  Cause: The exception was observed, but no matching import source was available to verify it.
   Evidence (command/log output): No module named 'yaml'
-- Proposed fix: Declare yaml in requirements.txt
+```
+
+For an actual missing import, run the project's failing check in fix mode with its intended interpreter:
+
+```powershell
+devfix $demo --python .venv\Scripts\python.exe `
+  --command "python -m pytest" --fix
+```
+
+If DevFix adds `PyYAML` to `requirements.txt`, that only changes the manifest. Install it into the same environment and rerun verification yourself:
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+devfix $demo --python .venv\Scripts\python.exe `
+  --command "python -m pytest"
 ```
 
 Docker service failure:

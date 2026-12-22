@@ -1,0 +1,1 @@
+# PyYAML is intentionally omitted for the missing-dependency example.

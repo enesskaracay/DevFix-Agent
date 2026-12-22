@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 ALLOWED_EXECUTABLES = {
@@ -33,11 +34,24 @@ def redact(text: str) -> str:
 
 
 class ToolManager:
-    def __init__(self, project_root: str | Path, timeout: int = 60):
+    def __init__(
+        self,
+        project_root: str | Path,
+        timeout: int = 60,
+        python_executable: str | Path | None = None,
+    ):
         self.project_root = Path(project_root).expanduser().resolve()
         if not self.project_root.is_dir():
             raise ToolError(f"Project root is not a directory: {self.project_root}")
         self.timeout = timeout
+        interpreter = Path(
+            sys.executable if python_executable is None else python_executable
+        ).expanduser()
+        if not interpreter.is_absolute():
+            interpreter = self.project_root / interpreter
+        self.python_executable = Path(os.path.abspath(interpreter))
+        if not self.python_executable.is_file():
+            raise ToolError(f"Python interpreter was not found: {self.python_executable}")
 
     def resolve(self, relative_path: str) -> Path:
         candidate = (self.project_root / relative_path).resolve()
@@ -87,9 +101,17 @@ class ToolManager:
                 f"Allowed: {', '.join(sorted(ALLOWED_EXECUTABLES))}"
             )
         self._validate_command(normalized_executable, parts[1:])
+        if normalized_executable in {"python", "python3"}:
+            process_parts = [str(self.python_executable), *parts[1:]]
+        elif normalized_executable == "pytest":
+            process_parts = [str(self.python_executable), "-m", "pytest", *parts[1:]]
+        elif normalized_executable in {"pip", "pip3"}:
+            process_parts = [str(self.python_executable), "-m", "pip", *parts[1:]]
+        else:
+            process_parts = parts
         try:
             process = subprocess.run(
-                parts,
+                process_parts,
                 cwd=self.project_root,
                 capture_output=True,
                 text=True,

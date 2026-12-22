@@ -10,7 +10,7 @@ except ModuleNotFoundError:
     import tomli as tomllib
 
 from .models import Evidence, Finding, FixProposal
-from .tools import ToolManager
+from .tools import ToolError, ToolManager
 
 
 class ProjectAnalyzer:
@@ -151,8 +151,12 @@ class DiagnosticEngine:
         error_text: str,
         command_outputs: list[tuple[str, int, str, str]],
         project_metadata: dict[str, object] | None = None,
+        source_evidence: dict[str, str] | None = None,
+        inspected_source_evidence: dict[str, str] | None = None,
     ) -> tuple[list[Finding], list[FixProposal]]:
         project_metadata = project_metadata or {}
+        source_evidence = source_evidence or {}
+        inspected_source_evidence = inspected_source_evidence or {}
         combined = error_text + "\n" + "\n".join(
             f"{command}\n{stdout}\n{stderr}" for command, _code, stdout, stderr in command_outputs
         )
@@ -195,20 +199,79 @@ class DiagnosticEngine:
                 for name in project_metadata.get("dependencies", [])
             }
             dependency_declared = re.sub(r"[-_.]+", "-", package).lower() in declared_packages
+            explicit_raise = self._source_statement(
+                source_evidence,
+                re.compile(r"^\s*raise\s+(?:builtins\.)?ModuleNotFoundError\b"),
+            ) or self._source_statement(
+                inspected_source_evidence,
+                re.compile(r"^\s*raise\s+(?:builtins\.)?ModuleNotFoundError\b"),
+            )
+            import_pattern = re.compile(
+                rf"^\s*(?:import\s+{re.escape(import_name)}(?:\.[A-Za-z_]\w*)*(?:\s+as\s+\w+)?(?:\s*,|$)"
+                rf"|from\s+{re.escape(import_name)}(?:\.[A-Za-z_]\w*)*\s+import\b)"
+            )
+            import_statement = self._source_statement(source_evidence, import_pattern)
+            command_confirms_failure = any(
+                exit_code != 0
+                and re.search(
+                    rf"(?:ModuleNotFoundError:\s*)?No module named ['\"]{re.escape(module)}['\"]",
+                    stdout + "\n" + stderr,
+                )
+                for _command, exit_code, stdout, stderr in command_outputs
+            )
+            verified_import_failure = (
+                command_confirms_failure
+                and import_statement is not None
+                and explicit_raise is None
+            )
             evidence = Evidence("command/log output", f"No module named '{module}'")
-            finding = Finding(
-                category="dependency",
-                title=f"Missing Python module: {module}",
-                explanation="Python could not import a module required by the project.",
-                evidence=(evidence,),
-                confidence="confirmed",
-                root_cause=(
-                    f"The '{package}' dependency is declared but unavailable in the active Python environment."
+            if explicit_raise:
+                title = f"Unverified Python module error: {module}"
+                explanation = (
+                    "The project source explicitly raises ModuleNotFoundError, so the exception "
+                    "message alone does not establish that the module is unavailable."
+                )
+                root_cause = (
+                    "The exception was observed, but the traceback source raises it explicitly; "
+                    "module availability has not been verified."
+                )
+                confidence = "hypothesis"
+            elif verified_import_failure:
+                title = f"Missing Python module: {module}"
+                explanation = "The traceback shows an import statement failing with ModuleNotFoundError."
+                root_cause = (
+                    f"The '{package}' dependency is declared but unavailable in the selected Python environment."
                     if dependency_declared
                     else f"The '{package}' dependency is not declared for the project."
-                ),
+                )
+                confidence = "confirmed"
+            else:
+                title = f"Unverified Python module error: {module}"
+                explanation = (
+                    "The exception text reports a missing module, but no matching source import "
+                    "was available to verify that the failure came from an import."
+                )
+                root_cause = (
+                    "The exception was observed, but module availability and dependency cause "
+                    "remain unverified."
+                )
+                confidence = "hypothesis"
+            finding_evidence = [evidence]
+            if explicit_raise:
+                finding_evidence.append(Evidence(explicit_raise[0], explicit_raise[1]))
+            elif import_statement:
+                finding_evidence.append(Evidence(import_statement[0], import_statement[1]))
+            finding = Finding(
+                category="dependency",
+                title=title,
+                explanation=explanation,
+                evidence=tuple(finding_evidence),
+                confidence=confidence,
+                root_cause=root_cause,
             )
             findings.append(finding)
+            if not verified_import_failure:
+                continue
             if dependency_declared:
                 proposals.append(FixProposal(
                     title=f"Install declared dependency {package}",
@@ -338,3 +401,15 @@ class DiagnosticEngine:
                 root_cause="Additional logs or an explicitly permitted diagnostic command are needed.",
             ))
         return findings, proposals
+
+    @staticmethod
+    def _source_statement(
+        source_evidence: dict[str, str],
+        pattern: re.Pattern[str],
+    ) -> tuple[str, str] | None:
+        for path, source in source_evidence.items():
+            for line in source.splitlines():
+                source_line = re.sub(r"^\s*\d+:\s*", "", line).strip()
+                if pattern.search(source_line):
+                    return path, source_line
+        return None

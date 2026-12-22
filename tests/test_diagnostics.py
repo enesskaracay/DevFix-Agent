@@ -7,7 +7,8 @@ def test_missing_dependency(tmp_path):
     findings, proposals = DiagnosticEngine().diagnose(
         ToolManager(tmp_path),
         "Traceback\nModuleNotFoundError: No module named 'yaml'",
-        [],
+        [("python -m pytest", 1, "", "ModuleNotFoundError: No module named 'yaml'")],
+        source_evidence={"app.py": "1: import yaml"},
     )
     assert any(f.category == "dependency" for f in findings)
     assert any(proposal.patch == "\nPyYAML\n" for proposal in proposals)
@@ -18,7 +19,8 @@ def test_dotted_import_maps_to_top_level_distribution(tmp_path):
     _, proposals = DiagnosticEngine().diagnose(
         ToolManager(tmp_path),
         "ModuleNotFoundError: No module named 'PIL.Image'",
-        [],
+        [("python -m pytest", 1, "", "ModuleNotFoundError: No module named 'PIL.Image'")],
+        source_evidence={"app.py": "1: from PIL import Image"},
     )
     assert proposals[0].patch == "\nPillow\n"
 
@@ -140,9 +142,46 @@ def test_declared_dependency_is_not_added_twice(tmp_path):
     findings, proposals = DiagnosticEngine().diagnose(
         tools,
         "ModuleNotFoundError: No module named 'yaml'",
-        [],
+        [("python -m pytest", 1, "", "ModuleNotFoundError: No module named 'yaml'")],
         ProjectAnalyzer(tools).metadata(),
+        source_evidence={"app.py": "1: import yaml"},
     )
     assert "declared" in findings[0].root_cause
     assert proposals[0].file_path is None
     assert not proposals[0].safe_to_apply
+
+
+def test_explicitly_raised_module_error_is_only_a_hypothesis(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "ModuleNotFoundError: No module named 'yaml'",
+        [],
+        source_evidence={"test_example.py": "8: raise ModuleNotFoundError(\"No module named 'yaml'\")"},
+    )
+    finding = findings[0]
+    assert finding.title == "Unverified Python module error: yaml"
+    assert finding.confidence == "hypothesis"
+    assert "explicitly raises" in finding.explanation
+    assert not proposals
+
+
+def test_module_error_without_matching_import_source_is_unverified(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "ModuleNotFoundError: No module named 'yaml'",
+        [],
+    )
+    assert findings[0].confidence == "hypothesis"
+    assert findings[0].title == "Unverified Python module error: yaml"
+    assert not proposals
+
+
+def test_matching_source_import_without_failed_check_is_not_confirmed(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "ModuleNotFoundError: No module named 'yaml'",
+        [],
+        source_evidence={"app.py": "1: import yaml"},
+    )
+    assert findings[0].confidence == "hypothesis"
+    assert not proposals
