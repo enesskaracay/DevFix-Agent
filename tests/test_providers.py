@@ -3,6 +3,7 @@ import urllib.error
 
 import pytest
 
+from devfix_agent.agent_tools import AgentToolbox
 from devfix_agent.models import ConversationMessage, ToolCall
 from devfix_agent.providers import (
     GeminiProvider,
@@ -11,6 +12,7 @@ from devfix_agent.providers import (
     ProviderError,
     create_provider,
 )
+from devfix_agent.tools import ToolManager
 
 
 class FakeResponse:
@@ -74,6 +76,28 @@ def test_ollama_tool_history_uses_native_tool_call_shape(monkeypatch):
         "function": {"name": "read_file", "arguments": {"path": "app.py"}},
     }]
     assert messages[1] == {"role": "tool", "content": "file contents"}
+
+
+def test_non_gemini_providers_keep_shared_tool_schemas(tmp_path, monkeypatch):
+    toolbox = AgentToolbox(ToolManager(tmp_path), approved_commands=["python -m pytest"])
+    expected_parameters = toolbox.definitions[0]["parameters"]
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["ollama"] = json.loads(request.data)
+        return FakeResponse({"message": {"content": "ok"}})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    OllamaProvider().chat([], toolbox.definitions, timeout=3)
+    assert captured["ollama"]["tools"][0]["function"]["parameters"] == expected_parameters
+
+    def fake_openai_urlopen(request, timeout):
+        captured["openai"] = json.loads(request.data)
+        return FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_openai_urlopen)
+    OpenAICompatibleProvider(api_key="test-key").chat([], toolbox.definitions, timeout=3)
+    assert captured["openai"]["tools"][0]["function"]["parameters"] == expected_parameters
 
 
 def test_openai_compatible_provider_uses_chat_completions(monkeypatch):
@@ -144,6 +168,43 @@ def test_gemini_uses_function_calling_api_and_environment_key(monkeypatch):
     assert "not-a-real-key" not in captured["url"]
     assert captured["payload"]["tools"][0]["functionDeclarations"][0]["name"] == "read_file"
     assert captured["timeout"] == 12
+
+
+def test_gemini_request_translates_actual_agent_tool_schemas(tmp_path, monkeypatch):
+    captured = {}
+    toolbox = AgentToolbox(ToolManager(tmp_path), approved_commands=["python -m pytest"])
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = json.loads(request.data)
+        return FakeResponse({"candidates": [{"content": {"parts": [{"text": "Ready."}]}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    GeminiProvider(api_key="test-key").chat(
+        [ConversationMessage(role="user", content="Investigate.")],
+        toolbox.definitions,
+        timeout=3,
+    )
+
+    declarations = captured["body"]["tools"][0]["functionDeclarations"]
+    assert [item["name"] for item in declarations] == [
+        item["name"] for item in toolbox.definitions
+    ]
+
+    def assert_gemini_schema(value):
+        if isinstance(value, dict):
+            assert "additionalProperties" not in value
+            if "type" in value:
+                assert value["type"] == value["type"].upper()
+            for item in value.values():
+                assert_gemini_schema(item)
+        elif isinstance(value, list):
+            for item in value:
+                assert_gemini_schema(item)
+
+    assert_gemini_schema(declarations)
+    run_check = next(item for item in declarations if item["name"] == "run_check")
+    assert run_check["parameters"]["properties"]["command"]["enum"] == ["python -m pytest"]
+    assert run_check["parameters"]["required"] == ["command"]
 
 
 def test_gemini_requires_environment_key_and_supports_custom_name(monkeypatch):

@@ -83,7 +83,9 @@ class GeminiProvider(LLMProvider):
             },
         }
         if tools:
-            payload["tools"] = [{"functionDeclarations": tools}]
+            payload["tools"] = [{
+                "functionDeclarations": [_to_gemini_function_declaration(tool) for tool in tools],
+            }]
         endpoint = (
             f"{self.base_url}/v1beta/models/"
             f"{urllib.parse.quote(self.model, safe='')}:generateContent"
@@ -335,6 +337,27 @@ def _to_gemini_contents(
         })
     flush_function_responses()
     return system_text, contents
+
+
+def _to_gemini_function_declaration(declaration: dict[str, Any]) -> dict[str, Any]:
+    """Translate the shared JSON Schema subset into Gemini Developer API Schema."""
+
+    def convert(value: Any) -> Any:
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        converted = {}
+        for key, item in value.items():
+            if key == "additionalProperties":
+                continue
+            if key == "type" and isinstance(item, str):
+                converted[key] = item.upper()
+            else:
+                converted[key] = convert(item)
+        return converted
+
+    return convert(declaration)
 
 
 def _to_openai_messages(messages: list[ConversationMessage]) -> list[dict[str, Any]]:
