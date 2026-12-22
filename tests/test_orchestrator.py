@@ -81,10 +81,29 @@ def test_failed_verification_reinvestigates_with_updated_project_metadata(tmp_pa
     assert any("re-analyzed" in item for item in report.limitations)
 
 
+def test_finding_created_after_verification_is_added_to_unresolved(tmp_path, monkeypatch):
+    outputs = iter([
+        (0, "1 passed", ""),
+        (1, "", "FAILED tests/test_after_fix.py::test_new_failure"),
+    ])
+    monkeypatch.setattr(ToolManager, "run", lambda _tools, _command: next(outputs))
+    report, _ = Agent(
+        str(tmp_path),
+        DeterministicProvider(),
+        fix_mode=True,
+        max_attempts=1,
+    ).run(
+        error_text="KeyError: 'DATABASE_URL'",
+        commands=["python -m pytest"],
+    )
+    assert any(finding.category == "test" for finding in report.findings)
+    assert any("Automated test failure" in item for item in report.unresolved)
+
+
 def test_project_only_run_reports_missing_error_evidence(tmp_path):
     report, _ = Agent(str(tmp_path), DeterministicProvider()).run()
     assert not report.findings
-    assert any("No failure evidence" in item for item in report.limitations)
+    assert any("No error text" in item for item in report.unresolved)
 
 
 def test_env_template_fix_preserves_existing_user_content(tmp_path):

@@ -52,11 +52,20 @@ class ToolManager:
         data = path.read_bytes()[:max_bytes]
         return redact(data.decode("utf-8", errors="replace"))
 
-    def list_files(self, max_files: int = 500) -> list[str]:
+    def list_files(self, relative_path: str = ".", max_files: int = 500) -> list[str]:
+        search_root = self.resolve(relative_path)
+        if not search_root.is_dir():
+            raise ToolError(f"Directory not found: {relative_path}")
         ignored = {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox"}
         result = []
-        for path in sorted(self.project_root.rglob("*")):
+        for path in sorted(search_root.rglob("*")):
             if any(part in ignored for part in path.parts):
+                continue
+            try:
+                resolved = path.resolve()
+                if resolved != self.project_root and self.project_root not in resolved.parents:
+                    continue
+            except OSError:
                 continue
             if path.is_file():
                 result.append(path.relative_to(self.project_root).as_posix())

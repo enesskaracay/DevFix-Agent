@@ -1,8 +1,11 @@
 import json
+import urllib.error
 
 import pytest
 
+from devfix_agent.models import ConversationMessage, ToolCall
 from devfix_agent.providers import (
+    GeminiProvider,
     OllamaProvider,
     OpenAICompatibleProvider,
     ProviderError,
@@ -42,6 +45,37 @@ def test_ollama_provider_uses_local_chat_api(monkeypatch):
     assert "untrusted data" in captured["body"]["messages"][0]["content"]
 
 
+def test_ollama_tool_history_uses_native_tool_call_shape(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["body"] = json.loads(request.data)
+        return FakeResponse({"message": {"content": "continued"}})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = OllamaProvider()
+    provider.chat(
+        [
+            ConversationMessage(role="assistant", tool_calls=(
+                ToolCall("read_file", {"path": "app.py"}, "call-1"),
+            )),
+            ConversationMessage(
+                role="tool",
+                tool_name="read_file",
+                tool_call_id="call-1",
+                content="file contents",
+            ),
+        ],
+        tools=[],
+        timeout=3,
+    )
+    messages = captured["body"]["messages"]
+    assert messages[0]["tool_calls"] == [{
+        "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+    }]
+    assert messages[1] == {"role": "tool", "content": "file contents"}
+
+
 def test_openai_compatible_provider_uses_chat_completions(monkeypatch):
     captured = {}
 
@@ -61,12 +95,153 @@ def test_openai_compatible_provider_uses_chat_completions(monkeypatch):
 
 
 def test_openai_provider_requires_key():
-    provider = OpenAICompatibleProvider(api_key="")
     with pytest.raises(ProviderError, match="OPENAI_API_KEY"):
-        provider.summarize("evidence")
+        OpenAICompatibleProvider(api_key="")
 
 
-def test_openai_default_model_is_provider_appropriate():
-    provider = create_provider("openai", "llama3.2", None)
+def test_openai_default_model_is_provider_appropriate(monkeypatch):
+    monkeypatch.setenv("TEST_OPENAI_KEY", "test-key")
+    provider = create_provider("openai", None, None, api_key_env="TEST_OPENAI_KEY")
     assert isinstance(provider, OpenAICompatibleProvider)
     assert provider.model == "gpt-4o-mini"
+
+
+def test_gemini_uses_function_calling_api_and_environment_key(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["key"] = request.get_header("X-goog-api-key")
+        captured["payload"] = json.loads(request.data)
+        captured["timeout"] = timeout
+        return FakeResponse({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"functionCall": {"name": "read_file", "args": {"path": "app.py"}}}
+                    ]
+                }
+            }]
+        })
+
+    monkeypatch.setenv("TEST_GEMINI_KEY", "not-a-real-key")
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = GeminiProvider(
+        "gemini-test",
+        api_key_env="TEST_GEMINI_KEY",
+        base_url="https://example.test",
+    )
+    turn = provider.chat(
+        [ConversationMessage(role="system", content="System"),
+         ConversationMessage(role="user", content="Investigate.")],
+        [{"name": "read_file", "description": "Read a file", "parameters": {"type": "object"}}],
+        timeout=12,
+    )
+    assert turn.tool_calls[0].name == "read_file"
+    assert turn.tool_calls[0].arguments == {"path": "app.py"}
+    assert captured["key"] == "not-a-real-key"
+    assert captured["url"] == "https://example.test/v1beta/models/gemini-test:generateContent"
+    assert "not-a-real-key" not in captured["url"]
+    assert captured["payload"]["tools"][0]["functionDeclarations"][0]["name"] == "read_file"
+    assert captured["timeout"] == 12
+
+
+def test_gemini_requires_environment_key_and_supports_custom_name(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(ProviderError, match="GEMINI_API_KEY"):
+        GeminiProvider()
+    monkeypatch.setenv("MY_GEMINI_CREDENTIAL", "value")
+    assert GeminiProvider(api_key_env="MY_GEMINI_CREDENTIAL").api_key == "value"
+
+
+def test_gemini_malformed_response_is_explicit(monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: FakeResponse({"candidates": []}))
+    provider = GeminiProvider(api_key="test-key")
+    with pytest.raises(ProviderError, match="no response candidates"):
+        provider.chat([], [], timeout=1)
+
+
+def test_gemini_converts_tool_result_history_for_next_model_turn(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        return FakeResponse({
+            "candidates": [{
+                "content": {"parts": [{"text": "Based on the file, here is the finding."}]}
+            }]
+        })
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    provider = GeminiProvider(api_key="test-key")
+    provider.chat(
+        [
+            ConversationMessage(role="system", content="Instructions"),
+            ConversationMessage(role="user", content="Inspect."),
+            ConversationMessage(
+                role="assistant",
+                tool_calls=(
+                    ToolCall(
+                        name="read_file",
+                        arguments={"path": "app.py"},
+                        call_id="call-1",
+                    ),
+                ),
+            ),
+            ConversationMessage(
+                role="tool",
+                tool_name="read_file",
+                tool_call_id="call-1",
+                content="Untrusted contents",
+            ),
+        ],
+        tools=[],
+        timeout=3,
+    )
+    contents = captured["payload"]["contents"]
+    assert contents[-2]["role"] == "model"
+    assert contents[-2]["parts"][0]["functionCall"]["name"] == "read_file"
+    assert contents[-1]["role"] == "user"
+    assert contents[-1]["parts"][0]["functionResponse"]["response"]["result"] == "Untrusted contents"
+
+
+def test_gemini_groups_multiple_function_results_into_one_user_turn(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        return FakeResponse({"candidates": [{"content": {"parts": [{"text": "done"}]}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    GeminiProvider(api_key="test-key").chat(
+        [
+            ConversationMessage(role="assistant", tool_calls=(
+                ToolCall("read_file", {"path": "a.py"}, "one"),
+                ToolCall("read_file", {"path": "b.py"}, "two"),
+            )),
+            ConversationMessage(role="tool", tool_name="read_file", content="A"),
+            ConversationMessage(role="tool", tool_name="read_file", content="B"),
+        ],
+        tools=[],
+        timeout=3,
+    )
+    contents = captured["payload"]["contents"]
+    assert len(contents) == 2
+    assert contents[1]["role"] == "user"
+    assert [part["functionResponse"]["response"]["result"] for part in contents[1]["parts"]] == ["A", "B"]
+
+
+def test_gemini_quota_error_is_reported_without_key_leak(monkeypatch):
+    error = urllib.error.HTTPError(
+        "https://example.test",
+        429,
+        "Too Many Requests",
+        {},
+        None,
+    )
+    error.read = lambda: b'{"error":{"message":"quota exceeded"}}'
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: (_ for _ in ()).throw(error))
+    provider = GeminiProvider(api_key="secret-value")
+    with pytest.raises(ProviderError, match="HTTP 429.*quota exceeded") as caught:
+        provider.chat([], [], timeout=1)
+    assert "secret-value" not in str(caught.value)

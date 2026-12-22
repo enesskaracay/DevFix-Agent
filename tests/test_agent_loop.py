@@ -1,0 +1,123 @@
+from devfix_agent.models import AgentTurn, ConversationMessage, ToolCall
+from devfix_agent.orchestrator import Agent
+from devfix_agent.providers import LLMProvider, ProviderError
+
+
+class ScriptedLiveProvider(LLMProvider):
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.histories = []
+
+    def chat(self, messages, tools, timeout):
+        self.histories.append((list(messages), list(tools), timeout))
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def summarize(self, context):
+        return "summary"
+
+
+def test_live_agent_calls_tools_and_evaluates_results_before_next_tool(tmp_path):
+    (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "requirements.txt"}),)),
+        AgentTurn(text="The error indicates PyYAML is missing; requirements.txt does not declare it."),
+    ])
+    report, _ = Agent(str(tmp_path), provider, max_steps=3).run(
+        error_text="ModuleNotFoundError: No module named 'yaml'",
+    )
+    assert report.agent_status == "completed"
+    assert report.ai_agent_used
+    assert [item.name for item in report.tool_uses] == ["inspect_project", "read_file"]
+    second_history = provider.histories[1][0]
+    assert second_history[-1].role == "tool"
+    assert "requirements.txt" in second_history[-1].content
+    final_history = provider.histories[2][0]
+    assert "pytest" in final_history[-1].content
+    assert "PyYAML" in report.agent_summary
+    assert any(proposal.file_path == "requirements.txt" for proposal in report.proposals)
+
+
+def test_live_model_fix_proposal_is_visible_but_never_applied(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "propose_fix",
+            {"file_path": "app.py", "patch": "value = 2\n", "rationale": "Use expected value"},
+        ),)),
+        AgentTurn(text="The value assignment appears incorrect."),
+    ])
+    report, _ = Agent(str(tmp_path), provider, fix_mode=True).run(error_text="Unexpected value")
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    ai_proposal = next(item for item in report.proposals if item.file_path == "app.py")
+    assert not ai_proposal.safe_to_apply
+    assert report.tool_uses[1].result.find("proposal_recorded_not_applied") >= 0
+
+
+def test_provider_unavailability_is_not_reported_as_an_ai_agent(tmp_path):
+    provider = ScriptedLiveProvider([ProviderError("Gemini request failed with HTTP 429")])
+    report, _ = Agent(str(tmp_path), provider).run(error_text="ModuleNotFoundError: No module named 'yaml'")
+    assert report.agent_status == "unavailable"
+    assert not report.ai_agent_used
+    assert any("Live AI investigation was unavailable" in item for item in report.unresolved)
+    assert any("HTTP 429" in item for item in report.limitations)
+
+
+def test_malformed_model_turn_is_reported_clearly(tmp_path):
+    provider = ScriptedLiveProvider([object()])
+    report, _ = Agent(str(tmp_path), provider).run(error_text="some error")
+    assert report.agent_status == "unavailable"
+    assert not report.ai_agent_used
+    assert any("malformed turn" in item for item in report.limitations)
+
+
+def test_missing_final_answer_after_tool_use_is_unresolved(tmp_path):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(),
+    ])
+    report, _ = Agent(str(tmp_path), provider).run(error_text="some error")
+    assert report.agent_status == "incomplete_no_final_answer"
+    assert report.unresolved
+
+
+def test_agent_step_limit_stops_unexecuted_calls(tmp_path):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+    ])
+    report, _ = Agent(str(tmp_path), provider, max_steps=1).run(error_text="some error")
+    assert report.agent_status == "step_limit"
+    assert len(report.tool_uses) == 1
+    assert "tool-call limit reached" in report.limitations[0]
+    assert report.unresolved
+
+
+def test_agent_deadline_stops_before_executing_a_late_tool(tmp_path, monkeypatch):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+    ])
+    clock = iter([0.0, 0.1, 2.0])
+    monkeypatch.setattr("devfix_agent.orchestrator.time.monotonic", lambda: next(clock))
+    report, _ = Agent(str(tmp_path), provider, agent_timeout=1).run(error_text="some error")
+    assert report.agent_status == "timeout"
+    assert not report.tool_uses
+    assert report.unresolved
+
+
+def test_unknown_tool_and_unapproved_command_are_rejected(tmp_path):
+    from devfix_agent.agent_tools import AgentToolbox
+    from devfix_agent.tools import ToolManager
+
+    toolbox = AgentToolbox(ToolManager(tmp_path), approved_commands=["python -m pytest"])
+    unknown, unknown_ok = toolbox.execute(ToolCall("delete_everything", {}))
+    escaped, escaped_ok = toolbox.execute(ToolCall("read_file", {"path": "../outside.txt"}))
+    command, command_ok = toolbox.execute(ToolCall("run_check", {"command": "python -c print(1)"}))
+    assert not unknown_ok and "Unknown tool" in unknown
+    assert not escaped_ok and "parent-directory traversal" in escaped
+    assert not command_ok and "not explicitly approved" in command

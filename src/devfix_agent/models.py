@@ -1,7 +1,37 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Literal
+from typing import Any, Literal
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    arguments: dict[str, Any]
+    call_id: str = ""
+
+
+@dataclass(frozen=True)
+class AgentTurn:
+    text: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConversationMessage:
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    tool_call_id: str = ""
+    tool_name: str = ""
+
+
+@dataclass(frozen=True)
+class ToolUse:
+    name: str
+    arguments: dict[str, Any]
+    result: str
+    succeeded: bool
 
 
 @dataclass(frozen=True)
@@ -43,6 +73,10 @@ class Verification:
 @dataclass
 class Report:
     project: str
+    agent_status: str = "not_started"
+    ai_agent_used: bool = False
+    agent_summary: str = ""
+    tool_uses: list[ToolUse] = field(default_factory=list)
     technologies: list[str] = field(default_factory=list)
     project_metadata: dict[str, object] = field(default_factory=dict)
     related_files: list[str] = field(default_factory=list)

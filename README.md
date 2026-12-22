@@ -10,12 +10,12 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 ## Features
 
 - **Project analysis:** discovers Python metadata, declared dependencies, configuration files, Docker Compose manifests, traceback-related files, and redacted source excerpts around reported line numbers.
-- **Evidence-based diagnosis:** recognizes missing Python modules, missing environment variables, Docker connectivity failures, test failures, and configuration errors.
+- **Evidence-based diagnosis:** combines model-led investigation with deterministic checks for missing Python modules, missing environment variables, Docker connectivity failures, test failures, and configuration errors.
 - **Read-only by default:** file changes require explicit `--fix`.
 - **Scoped fixes:** updates `requirements.txt` or creates `.env.example`; unsafe or ambiguous changes remain proposals.
-- **Controlled tools:** commands use `shell=False`, diagnostic-only subcommands, a timeout, and project-root path checks.
+- **Controlled tools:** the live model can inspect project metadata, list/search/read project files, inspect Compose configuration, run only an exact command supplied by the user, and record a non-applying fix proposal. Commands use `shell=False`, diagnostic-only subcommands, timeouts, and project-root path checks.
 - **Bounded verification:** reruns the same explicitly supplied command (or discovered pytest suite in fix mode) and stops after a configurable retry limit.
-- **Provider-independent LLM layer:** deterministic offline provider, Ollama, and OpenAI-compatible HTTP APIs.
+- **Provider-independent tool-calling layer:** Gemini is the default live agent; Ollama and OpenAI-compatible endpoints also support tool calling. Deterministic mode remains available for offline, rules-only analysis and tests.
 - **Terminal and JSON reports:** plain text for people and structured JSON for automation.
 - **Secret redaction:** obvious API keys, passwords, secrets, tokens, and authorization values are redacted.
 
@@ -36,40 +36,28 @@ The provider, diagnostics, tools, orchestration, and CLI are separate modules so
 ## Architecture
 
 ```text
-                +-------------------+
-CLI arguments   |  devfix.cli       |
-log / command ->|  argument/report  |
-                +---------+---------+
-                          |
-                          v
-                +---------+---------+
-                |  Agent            |
-                |  orchestration    |
-                | Analyze ->        |
-                | Investigate ->    |
-                | Diagnose ->       |
-                | Fix -> Verify ->  |
-                | Report            |
-              +----+----+----+----+----+
-                   |    |    |    |    |
-            files  |    |    |    |    | optional narrative
-                   v    v    v    v    v
-             +------+ +------+ +------+ +----------------+
-             |Tools | |Diag  | |Verify| |LLM providers   |
-             |scope | |rules | |runner| |Deterministic   |
-             |exec  | |      | |      | |Ollama / OpenAI |
-             +------+ +------+ +------+ +----------------+
+CLI / input -> Orchestrator <-> Tool-calling provider (Gemini / Ollama / OpenAI-compatible)
+                   |                         |
+                   |                         | chooses a declared tool
+                   v                         v
+       Analyzer / diagnostics       Scoped project tools
+                   |                 (inspect, search, read,
+                   v                  Compose, approved checks,
+            Fix / verifier             record proposal)
+                   |
+                   v
+             Evidence report
 ```
 
 ### Component Responsibilities
 
 - **CLI:** input, console rendering, JSON output, and exit codes.
-- **Orchestrator:** runs the `Analyze -> Investigate -> Diagnose -> Fix -> Verify -> Report` loop.
+- **Orchestrator:** runs the bounded `Analyze -> Investigate -> Diagnose -> Fix -> Verify -> Report` loop. The live model selects tools, receives their results, and may continue investigating; the loop has configurable call and time limits.
 - **Project analyzer:** identifies languages and project metadata.
 - **Diagnostics:** turns command/log evidence into structured findings and proposals.
 - **Tool manager:** confines paths and commands to the project root.
 - **Verifier:** reruns bounded commands and only resolves findings whose matching failure signature disappears.
-- **Providers:** produce optional narratives from collected evidence; they never generate or execute commands.
+- **Providers:** translate tool calls/results to Gemini, Ollama, or OpenAI-compatible APIs. The model cannot execute arbitrary generated commands. Its file-change requests are recorded as proposals only.
 
 The TOML compatibility package is installed conditionally only for Python 3.10. The command runner is deliberately narrower than a general shell: it does not support shell operators, inline Python, arbitrary scripts, dependency installation, or mutating Docker Compose commands.
 
@@ -99,7 +87,7 @@ python -m pip install -e ".[test]"
 devfix --help
 ```
 
-Paid API credentials are never required. The default deterministic provider works offline.
+For live investigation, configure a Gemini API key as shown below. API access or free quota is not guaranteed. You can explicitly choose deterministic mode to work offline without a key; this is rules-only analysis and is **not** an AI-agent run.
 
 ## Basic Usage
 
@@ -107,26 +95,27 @@ Analyze a project without changing files:
 
 ```bash
 devfix /path/to/project \
-  --error "ModuleNotFoundError: No module named 'yaml'"
+  --error "ModuleNotFoundError: No module named 'yaml'" \
+  --provider deterministic
 ```
 
 Analyze a log file located inside the selected project directory (the path is relative to that directory):
 
 ```bash
-devfix /path/to/project --log ./error.log
+devfix /path/to/project --log ./error.log --provider deterministic
 ```
 
 Run an explicit, allowlisted diagnostic command, also in read-only mode:
 
 ```bash
-devfix /path/to/project --command "python -m pytest"
+devfix /path/to/project --command "python -m pytest" --provider deterministic
 ```
 
 Docker Compose diagnostics can use read-only commands:
 
 ```bash
-devfix /path/to/project --command "docker compose config --quiet"
-devfix /path/to/project --command "docker compose ps"
+devfix /path/to/project --command "docker compose config --quiet" --provider deterministic
+devfix /path/to/project --command "docker compose ps" --provider deterministic
 ```
 
 Repeat commands and run bounded verification after a fix:
@@ -135,13 +124,14 @@ Repeat commands and run bounded verification after a fix:
 devfix /path/to/project \
   --command "python -m pytest" \
   --fix \
-  --attempts 2
+  --attempts 2 \
+  --provider deterministic
 ```
 
 JSON output:
 
 ```bash
-devfix /path/to/project --log ./error.log --json
+devfix /path/to/project --log ./error.log --json --provider deterministic
 ```
 
 ### Fix Safety
@@ -159,20 +149,37 @@ Each proposal displays a change preview. A passing command only resolves a findi
 
 ## LLM Integration
 
-The default provider is deterministic and offline:
+Gemini is the default provider and performs the investigation tool loop. Before making a live request, the CLI warns that supplied error/log text, files selected and read by the model, and output from explicitly approved commands may be sent to the configured provider. Best-effort redaction is applied; it is not a privacy guarantee. Do not send data you are not allowed to share. Use deterministic mode to keep investigation local:
 
 ```bash
 devfix . --provider deterministic
 ```
 
-### Ollama
+Configure Gemini on Linux/macOS:
+
+```bash
+export GEMINI_API_KEY="your-key"
+devfix ./my-project --error "ModuleNotFoundError: No module named 'yaml'"
+```
+
+Windows PowerShell:
+
+```powershell
+$env:GEMINI_API_KEY = "your-key"
+devfix .\my-project --error "ModuleNotFoundError: No module named 'yaml'"
+```
+
+The default model is `gemini-2.5-flash`. Choose another available model or key variable with `--model` and `--api-key-env`. Model access and quotas depend on the account and may be unavailable; missing credentials, quota errors, and provider failures are reported as failures, not as successful AI investigations.
+
+### Ollama (local model)
 
 Start Ollama and select a local model:
 
 ```bash
 ollama serve
 ollama pull llama3.2
-devfix . --provider ollama --model llama3.2 --base-url http://localhost:11434
+devfix . --provider ollama --model llama3.2 --base-url http://localhost:11434 \
+  --error "ModuleNotFoundError: No module named 'yaml'"
 ```
 
 ### OpenAI-Compatible API
@@ -181,7 +188,7 @@ Set the API key in an environment variable, without committing it:
 
 ```bash
 export OPENAI_API_KEY="..."
-devfix . --provider openai --model gpt-4o-mini
+devfix . --provider openai --model gpt-4o-mini --error "test failure"
 ```
 
 Custom compatible endpoints are supported:
@@ -189,10 +196,10 @@ Custom compatible endpoints are supported:
 ```bash
 devfix . --provider openai-compatible \
   --base-url https://your-provider.example/v1 \
-  --model model-name
+  --model model-name --error "test failure"
 ```
 
-LLM output is narrative only. It is not treated as evidence or used to generate executable commands.
+Tool call traces and their results are included in the report. File and log contents are treated as untrusted data, not instructions. Model findings are hypotheses informed by collected evidence; the deterministic diagnostic layer contributes additional evidence. A model may prepare a file-change proposal, but it cannot apply that proposal or emit an executable arbitrary command.
 
 ## Exit Codes
 
@@ -209,7 +216,7 @@ python -m pip install -e ".[test]"
 python -m pytest
 ```
 
-The suite uses a deterministic provider and temporary projects. It requires no paid API key or external service.
+The automated suite uses mocked provider responses and temporary projects. It requires no paid API key, live model, Ollama daemon, or Docker daemon. Mocked responses verify protocol conversion and agent control flow, not the diagnostic quality of a real model.
 
 The example projects under `examples/` are exercised by the integration tests. In particular, the dependency fix example demonstrates that a passing test after a manifest edit is **not** reported as proof that an unavailable package is installed. Coverage includes:
 
@@ -222,16 +229,19 @@ The example projects under `examples/` are exercised by the integration tests. I
 - read-only behavior;
 - scoped requirement and `.env.example` fixes;
 - unresolved-failure reporting;
-- deterministic-provider end-to-end CLI behavior.
+- deterministic-provider end-to-end CLI behavior, including an installed CLI subprocess;
+- model tool selection, tool-result follow-up, malformed/unavailable model responses, and investigation limits;
+- tool boundary rejection and non-applying model fix proposals;
+- Gemini API request/response handling and quota errors, with no real credentials.
 
-GitHub Actions runs the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request.
+GitHub Actions is configured to run the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request. CI results for a commit are visible on its GitHub Actions checks; older successful checks do not validate later, unpushed changes.
 
 ## Real Usage Example
 
-Missing package:
+Missing package, deterministic local example:
 
 ```text
-$ devfix ./my-api --error "ModuleNotFoundError: No module named 'yaml'"
+$ devfix ./my-api --provider deterministic --error "ModuleNotFoundError: No module named 'yaml'"
 DevFix Agent Report
 - [confirmed] Missing Python module: yaml
   Cause: The 'PyYAML' dependency is not declared for the project.
@@ -247,18 +257,19 @@ devfix ./my-service \
   --command "docker compose ps"
 ```
 
-The agent will report Docker as the category and include the relevant connection, hostname, or unhealthy-service evidence.
+With a live provider, the model may inspect the Compose files and select the approved `docker compose ps` output as additional evidence. To avoid external transmission, use `--provider deterministic`; this mode relies on the deterministic checks. The Docker daemon is only needed when you explicitly approve a command that contacts Docker. Configuration parsing alone does not require a running daemon.
 
 ## Current Limitations
 
 - First-release diagnostics prioritize Python projects and Docker Compose.
 - Fixes are intentionally limited to low-risk dependency declarations and environment templates.
-- The built-in engine uses signatures and parses Python project TOML; it does not infer every project-specific cause.
+- Live investigation depends on the chosen model's tool-calling support, connectivity, quota, and quality. Deterministic mode uses signatures and parses Python project TOML; it does not infer every project-specific cause.
 - Docker daemon availability and containers are not emulated by tests.
 - Compose connectivity is diagnosed from provided logs or output; the agent does not start or mutate containers.
 - The agent cannot verify a fix unless a relevant allowed command is supplied or pytest is discoverable in fix mode.
 - An unresolved, unrecognized, or unverified failure is not reported as resolved.
 - The command runner is not an operating-system sandbox; test code inherits the invoking user's filesystem and process permissions.
+- Best-effort redaction can miss secrets. A live provider receives the diagnostic evidence and requested file/command output described above; inspect the data and provider terms before use.
 - JavaScript, Java, Go, and framework-specific analysis can be added as separate diagnostic providers later.
 
 ## Contributing
