@@ -11,11 +11,12 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 
 - **Project analysis:** discovers Python metadata, declared dependencies, configuration files, Docker Compose manifests, traceback-related files, and redacted source excerpts around reported line numbers.
 - **Evidence-based diagnosis:** combines model-led investigation with deterministic checks for missing Python modules, missing environment variables, Docker connectivity failures, test failures, and configuration errors.
-- **Read-only by default:** file changes require explicit `--fix`.
+- **Read-only by default:** file changes require explicit `--fix` or `--apply-ai-fixes`.
 - **Scoped fixes:** updates `requirements.txt` or creates `.env.example`; unsafe or ambiguous changes remain proposals.
-- **Controlled tools:** the live model can inspect project metadata, list/search/read project files, inspect Compose configuration, run only an exact command supplied by the user, and record a non-applying fix proposal. Commands use `shell=False`, diagnostic-only subcommands, timeouts, and project-root path checks.
+- **Opt-in AI patches:** the live model can prepare unique-context changes for reviewed Python, dependency/configuration manifest, and Compose files; previews are unified diffs, and writing is separately enabled with `--apply-ai-fixes`.
+- **Controlled tools:** the live model can inspect project metadata, list/search/read project files, inspect Compose configuration, run only an exact command supplied by the user, record fix proposals, and prepare a non-applying patch preview. Commands use `shell=False`, diagnostic-only subcommands, timeouts, and project-root path checks.
 - **Explicit Python environment:** Python, pytest, and pip checks run through DevFix's current interpreter by default; `--python` selects a project interpreter explicitly.
-- **Explicit, bounded verification:** runs only commands the user supplied with `--command`; after a fix, it reruns those commands up to a configurable retry limit. It never discovers or runs project tests automatically.
+- **Explicit, bounded verification:** runs only commands the user supplied with `--command`; after a fix, it reruns those commands up to a configurable retry limit. Failed verification triggers a safe rollback of AI patches when files remain unchanged. It never discovers or runs project tests automatically.
 - **Provider-independent tool-calling layer:** Gemini is the default live agent; Ollama and OpenAI-compatible endpoints also support tool calling. Deterministic mode remains available for offline, rules-only analysis and tests.
 - **Terminal and JSON reports:** plain text for people and structured JSON for automation.
 - **Secret redaction:** obvious API keys, passwords, secrets, tokens, and authorization values are redacted.
@@ -59,7 +60,7 @@ CLI / input -> Orchestrator <-> Tool-calling provider (Gemini / Ollama / OpenAI-
 - **Evidence report:** keeps deterministic findings distinct from model hypotheses; model hypotheses cite successful tool results and remain unverified until independently checked.
 - **Tool manager:** confines paths and commands to the project root.
 - **Verifier:** reruns bounded commands and only resolves findings whose matching failure signature disappears.
-- **Providers:** translate tool calls/results to Gemini, Ollama, or OpenAI-compatible APIs. The model cannot execute arbitrary generated commands. Its file-change requests are recorded as proposals only.
+- **Providers:** translate tool calls/results to Gemini, Ollama, or OpenAI-compatible APIs. The model cannot execute arbitrary generated commands. Its file changes are structured text replacements, staged as previews, and only applied after explicit opt-in.
 
 The TOML compatibility package is installed conditionally only for Python 3.10. The command runner is deliberately narrower than a general shell: it does not support shell operators, inline Python, arbitrary scripts, dependency installation, or mutating Docker Compose commands.
 
@@ -146,6 +147,22 @@ devfix /path/to/project \
   --provider deterministic
 ```
 
+To let a live model prepare a source/manifest patch, inspect its diff, and explicitly apply it, use `--apply-ai-fixes`. The model must read each target first. `--fix` remains a separate opt-in for the legacy `requirements.txt`/`.env.example` edits:
+
+```powershell
+# Read-only preview; no file is changed.
+devfix $demo --error "AssertionError: expected 2, got 1" --command "python -m pytest"
+
+# Explicitly allow prepared AI patches and rerun only the command you approved.
+devfix $demo --error "AssertionError: expected 2, got 1" `
+  --command "python -m pytest" --apply-ai-fixes --attempts 1
+
+# Undo the latest AI patch batch if its files are still unchanged.
+devfix $demo --undo-ai-fixes
+```
+
+If a command is omitted, DevFix does not discover or run tests; an applied AI patch is reported as unverified. If the approved verification fails, DevFix attempts to roll back the AI patch batch unless the files changed in the meantime. A rollback conflict preserves the user's current file and is reported for manual handling. The undo journal stores prior file content locally under `.devfix-agent/undo.json`.
+
 JSON output:
 
 ```bash
@@ -154,12 +171,18 @@ devfix /path/to/project --log ./error.log --json --provider deterministic
 
 ### Fix Safety
 
-`--fix` permits only identified safe patches:
+`--fix` retains the original limited deterministic behavior and permits only identified safe edits:
 
 - append a missing package to `requirements.txt`;
 - create or append a required name to `.env.example`.
 
-It does not install dependencies, delete files, overwrite existing source files, or apply pyproject changes. Those changes remain proposals for manual review.
+It does not install dependencies, delete files, overwrite existing source files, or apply AI code changes. AI change previews are never applied by `--fix` alone.
+
+The live model may prepare a structured exact-context replacement with `prepare_code_change`. DevFix requires the model to have successfully read the target file first, validates the path/type and a unique old-text match, refuses redaction markers, and checks that the complete file has not changed since the preview was prepared. Targets are limited to Python source, dependency/configuration manifests, lock files, and Compose YAML. `REQUIREMENTS.md`, environment/secret files, logs, virtual environments, internal metadata, symlinks, and paths outside the selected project are not patchable. A unified diff and rationale are shown whether or not the patch is applied.
+
+Applying a model-prepared patch requires the separate `--apply-ai-fixes` opt-in. This flag does not enable the legacy `--fix` edits; use both flags only when you explicitly want both behaviors. Each write is staged and atomically replaced after all targets pass preflight. For multi-file batches, a preflight or write failure leaves no intentional partial changes; if a partial write cannot be safely restored, DevFix reports it and preserves the undo record. Verification runs only commands the user explicitly provided. No command means no check is run and an applied AI patch remains unresolved/unverified. If verification fails, DevFix attempts to restore only its latest AI patch batch, and only if each file still has the exact content DevFix wrote.
+
+Successful AI patches are recorded in `.devfix-agent/undo.json` inside the selected project. This local journal contains the previous file bytes so undo can restore them; it is excluded from model-visible project listings and cannot be read by project tools. Protect this file like source code because it may contain prior sensitive content. `--undo-ai-fixes` restores the most recent batch only when all files still match DevFix's applied versions; a user edit or symlink causes a reported conflict and is left untouched. This is a best-effort local journal, not a security boundary against a user or process that can edit the project directory.
 
 Each proposal displays a change preview. A passing command only resolves a finding when that same command previously failed with matching diagnostic evidence and the failure signature is absent on rerun. A successful but unrelated test run does not resolve a supplied log error. Failed verification output is analyzed again using the updated project metadata; any alternative change is presented for review rather than applied automatically. When no relevant verification command is available, the report leaves the finding unresolved.
 
@@ -225,7 +248,7 @@ devfix . --provider openai-compatible \
   --model model-name --error "test failure"
 ```
 
-Tool call traces and their results are included in the report. File and log contents are treated as untrusted data, not instructions. Model findings are hypotheses informed by collected evidence; the deterministic diagnostic layer contributes additional evidence. A model may prepare a file-change proposal, but it cannot apply that proposal or emit an executable arbitrary command.
+Tool call traces and their results are included in the report. File and log contents are treated as untrusted data, not instructions. Model findings are hypotheses informed by collected evidence; the deterministic diagnostic layer contributes additional evidence. The model can prepare a structured patch preview and, only with `--apply-ai-fixes`, apply the scoped text change. It cannot execute generated commands.
 
 ## Exit Codes
 
@@ -314,7 +337,7 @@ Compose findings distinguish configuration acceptance from runtime health. A suc
 ## Current Limitations
 
 - First-release diagnostics prioritize Python projects and Docker Compose.
-- Fixes are intentionally limited to low-risk dependency declarations and environment templates.
+- `--fix` remains limited to dependency declarations and environment templates; AI patches require a separate explicit opt-in and are restricted to supported text files.
 - Live investigation depends on the chosen model's tool-calling support, connectivity, quota, and quality. Deterministic mode uses signatures and parses Python project TOML; it does not infer every project-specific cause.
 - Docker daemon availability and containers are not emulated by tests.
 - Docker daemon information was available during Stage 2, but this environment had no Docker Compose plugin or standalone `docker-compose`; no live Compose command or container scenario could be run.

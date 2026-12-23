@@ -115,6 +115,51 @@ def test_non_gemini_providers_keep_shared_tool_schemas(tmp_path, monkeypatch):
     assert captured["openai"]["tools"][0]["function"]["parameters"] == expected_parameters
 
 
+def test_ai_patch_tool_schema_is_supported_by_all_providers(tmp_path, monkeypatch):
+    toolbox = AgentToolbox(ToolManager(tmp_path))
+    expected = next(item for item in toolbox.definitions if item["name"] == "prepare_code_change")
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["gemini"] = json.loads(request.data)
+        return FakeResponse({"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    GeminiProvider(api_key="test-key").chat([], toolbox.definitions, timeout=3)
+    gemini_tool = next(
+        item for item in captured["gemini"]["tools"][0]["functionDeclarations"]
+        if item["name"] == "prepare_code_change"
+    )
+    assert gemini_tool["parameters"]["properties"]["file_path"]["type"] == "STRING"
+    assert gemini_tool["parameters"]["required"] == [
+        "file_path", "old_text", "new_text", "rationale",
+    ]
+
+    def fake_ollama(request, timeout):
+        captured["ollama"] = json.loads(request.data)
+        return FakeResponse({"message": {"content": "ok"}})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_ollama)
+    OllamaProvider().chat([], toolbox.definitions, timeout=3)
+    ollama_tool = next(
+        item["function"] for item in captured["ollama"]["tools"]
+        if item["function"]["name"] == "prepare_code_change"
+    )
+    assert ollama_tool["parameters"] == expected["parameters"]
+
+    def fake_openai(request, timeout):
+        captured["openai"] = json.loads(request.data)
+        return FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_openai)
+    OpenAICompatibleProvider(api_key="test-key").chat([], toolbox.definitions, timeout=3)
+    openai_tool = next(
+        item["function"] for item in captured["openai"]["tools"]
+        if item["function"]["name"] == "prepare_code_change"
+    )
+    assert openai_tool["parameters"] == expected["parameters"]
+
+
 def test_openai_compatible_provider_uses_chat_completions(monkeypatch):
     captured = {}
 

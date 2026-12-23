@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .models import FixProposal, Report, ToolUse
 from .orchestrator import Agent
+from .patching import PatchManager
 from .providers import ProviderError, create_provider
 from .tools import ToolError, ToolManager, redact
 
@@ -27,6 +28,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--error", "--error-text", dest="error_text", default="", help="Direct error text")
     parser.add_argument("--command", action="append", default=[], help="Explicitly allowed command to run; repeatable")
     parser.add_argument("--fix", action="store_true", help="Enable scoped, safe fixes")
+    patch_actions = parser.add_mutually_exclusive_group()
+    patch_actions.add_argument(
+        "--apply-ai-fixes",
+        action="store_true",
+        help="Apply model-prepared patches after preview (explicit opt-in; separate from --fix)",
+    )
+    patch_actions.add_argument(
+        "--undo-ai-fixes",
+        action="store_true",
+        help="Undo the latest DevFix AI patch batch if files have not changed since",
+    )
     parser.add_argument("--attempts", type=int, default=2, help="Maximum verification attempts (default: 2)")
     parser.add_argument("--timeout", type=int, default=60, help="Command timeout in seconds")
     parser.add_argument(
@@ -61,6 +73,30 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --agent-timeout must be at least 1 second", file=sys.stderr)
         return 2
 
+    if args.undo_ai_fixes:
+        if args.command or args.error_text.strip() or args.log or args.fix:
+            print(
+                "Error: --undo-ai-fixes cannot be combined with diagnostics, commands, or --fix.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            manager = PatchManager(ToolManager(project).project_root)
+            results = manager.undo_latest()
+        except (OSError, ToolError, ValueError) as exc:
+            print(f"Error: {redact(str(exc))}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps([
+                {"file_path": item.file_path, "status": item.status, "message": item.message}
+                for item in results
+            ], ensure_ascii=False, indent=2))
+        else:
+            print("DevFix AI patch undo:")
+            for item in results:
+                print(f"- {item.file_path or '(batch)'} [{item.status}]: {item.message}")
+        return 0 if results and all(item.status == "rolled_back" for item in results) else 1
+
     try:
         error_text = redact(args.error_text)
         if args.log:
@@ -81,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             max_steps=args.max_steps,
             agent_timeout=args.agent_timeout,
             python_executable=args.python_executable,
+            apply_ai_fixes=args.apply_ai_fixes,
         )
         report, provider_summary = agent.run(error_text=error_text, commands=args.command)
     except (OSError, ToolError, ValueError, ProviderError) as exc:
@@ -215,15 +252,42 @@ def format_report(report: Report, provider_summary: str) -> str:
         else:
             lines.append("  Status: not applied; use --fix for supported edits or review the required manual action")
 
+    lines.extend(["", "AI code change previews:"])
+    if not report.ai_changes:
+        lines.append("- None prepared.")
+    for change in report.ai_changes:
+        lines.append(f"- {change.file_path} [{change.status}]: {change.message}")
+        lines.append(f"  Rationale: {change.rationale}")
+        if change.diff:
+            lines.append("  Diff:")
+            lines.extend(f"    {line}" for line in change.diff.rstrip().splitlines())
+
     lines.extend([
         "",
-        "File changes applied (package installation and general AI patches are not performed):",
+        "File changes applied:",
     ])
     if not report.fixes_applied:
-        lines.append("- None (read-only mode or no safe fix)." )
+        lines.append("- None (read-only mode or no supported safe fix).")
     else:
         for fix in report.fixes_applied:
             lines.append(f"- {fix}")
+    if report.ai_changes and any(
+        change.status in {"applied", "rolled_back"} for change in report.ai_changes
+    ):
+        lines.extend(
+            f"- AI patch: {change.file_path} ({'applied' if change.status == 'applied' else 'applied, then rolled back'})"
+            for change in report.ai_changes
+            if change.status in {"applied", "rolled_back"}
+        )
+
+    lines.extend(["", "AI patch rollback:"])
+    if not report.rollback_results:
+        lines.append("- Not performed.")
+    else:
+        lines.extend(
+            f"- {item.file_path or '(batch)'} [{item.status}]: {item.message}"
+            for item in report.rollback_results
+        )
 
     lines.extend(["", "Verification:"])
     if not report.verifications:

@@ -6,6 +6,7 @@ from typing import Any
 
 from .diagnostics import ProjectAnalyzer
 from .models import FixProposal, ToolCall
+from .patching import PatchManager
 from .tools import ToolError, ToolManager, redact
 
 MAX_TOOL_OUTPUT = 8_000
@@ -84,6 +85,24 @@ _BASE_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "prepare_code_change",
+        "description": (
+            "Prepare a bounded text replacement as a code/configuration patch for review. "
+            "This never writes files; use only text from project evidence and cite the exact old text."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+                "rationale": {"type": "string"},
+            },
+            "required": ["file_path", "old_text", "new_text", "rationale"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "propose_fix",
         "description": "Prepare a visible fix proposal for review. This tool never edits files.",
         "parameters": {
@@ -101,9 +120,15 @@ _BASE_TOOLS: list[dict[str, Any]] = [
 
 
 class AgentToolbox:
-    def __init__(self, tools: ToolManager, approved_commands: list[str] | None = None):
+    def __init__(
+        self,
+        tools: ToolManager,
+        approved_commands: list[str] | None = None,
+        patch_manager: PatchManager | None = None,
+    ):
         self.tools = tools
         self.approved_commands = list(dict.fromkeys(approved_commands or []))
+        self.patch_manager = patch_manager or PatchManager(tools.project_root)
         self.fix_proposals: list[FixProposal] = []
         self._definitions = [dict(item) for item in _BASE_TOOLS]
         if self.approved_commands:
@@ -135,6 +160,11 @@ class AgentToolbox:
             result = self._dispatch(call)
             return self._limit_output(redact(result)), True
         except (ToolError, OSError, UnicodeError, ValueError) as exc:
+            if call.name == "prepare_code_change":
+                self.patch_manager.record_rejection(
+                    call.arguments.get("file_path") if isinstance(call.arguments, dict) else None,
+                    str(exc),
+                )
             return self._limit_output(f"Tool error: {redact(str(exc))}"), False
 
     def _dispatch(self, call: ToolCall) -> str:
@@ -157,6 +187,7 @@ class AgentToolbox:
             self._require_keys(arguments, {"path"})
             path = self._project_relative(arguments["path"])
             content = self.tools.read_text(path, max_bytes=64_000)
+            self.patch_manager.mark_inspected(path)
             return f"File: {path}\n{content}"
         if call.name == "search_files":
             self._require_keys(arguments, {"query"}, {"path"})
@@ -199,6 +230,21 @@ class AgentToolbox:
                 "exit_code": code,
                 "stdout": stdout[:4_000],
                 "stderr": stderr[:4_000],
+            })
+        if call.name == "prepare_code_change":
+            self._require_keys(arguments, {"file_path", "old_text", "new_text", "rationale"})
+            patch = self.patch_manager.prepare(
+                arguments["file_path"],
+                arguments["old_text"],
+                arguments["new_text"],
+                arguments["rationale"],
+            )
+            return self._json({
+                "status": "preview_only",
+                "file_path": patch.file_path,
+                "rationale": patch.rationale,
+                "diff": patch.diff,
+                "applied": False,
             })
         if call.name == "propose_fix":
             self._require_keys(arguments, {"file_path", "patch", "rationale"})

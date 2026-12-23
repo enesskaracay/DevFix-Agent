@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from devfix_agent.cli import main
+from devfix_agent.patching import PatchManager
 
 
 def test_cli_json_missing_dependency(tmp_path, capsys):
@@ -220,3 +221,32 @@ def test_successful_compose_config_does_not_claim_service_health(tmp_path, monke
     assert "docker compose config --quiet: passed (exit 0)." in output
     assert "Overall outcome: COMPOSE CONFIG ACCEPTED; SERVICE HEALTH NOT VERIFIED" in output
     assert "does not start containers or verify service health" in output
+
+
+def test_cli_undo_restores_latest_devfix_ai_patch(tmp_path, capsys):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    patch_manager = PatchManager(tmp_path)
+    patch_manager.mark_inspected("app.py")
+    patch_manager.prepare("app.py", "value = 1", "value = 2", "Focused correction.")
+    patch_manager.apply()
+
+    code = main([str(tmp_path), "--undo-ai-fixes"])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    assert "[rolled_back]" in output
+
+
+def test_cli_undo_refuses_combined_project_command(tmp_path, capsys):
+    code = main([
+        str(tmp_path),
+        "--undo-ai-fixes",
+        "--command",
+        "python -m pytest",
+    ])
+    output = capsys.readouterr()
+
+    assert code == 2
+    assert "--undo-ai-fixes cannot be combined" in output.err

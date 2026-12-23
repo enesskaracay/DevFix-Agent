@@ -61,6 +61,8 @@ class ToolManager:
         return candidate
 
     def read_text(self, relative_path: str, max_bytes: int = 1_000_000) -> str:
+        if ".devfix-agent" in Path(relative_path).parts:
+            raise ToolError("DevFix's local undo journal is not available to project tools")
         path = self.resolve(relative_path)
         if not path.is_file():
             raise ToolError(f"File not found: {relative_path}")
@@ -71,7 +73,7 @@ class ToolManager:
         search_root = self.resolve(relative_path)
         if not search_root.is_dir():
             raise ToolError(f"Directory not found: {relative_path}")
-        ignored = {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox"}
+        ignored = {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", ".devfix-agent"}
         result = []
         for path in sorted(search_root.rglob("*")):
             if any(part in ignored for part in path.parts):

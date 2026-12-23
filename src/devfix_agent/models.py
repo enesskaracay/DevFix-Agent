@@ -73,6 +73,15 @@ class Verification:
 
 
 @dataclass
+class PatchRecord:
+    file_path: str
+    rationale: str
+    diff: str
+    status: str
+    message: str
+
+
+@dataclass
 class Report:
     project: str
     agent_status: str = "not_started"
@@ -85,6 +94,8 @@ class Report:
     related_file_evidence: dict[str, str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     proposals: list[FixProposal] = field(default_factory=list)
+    ai_changes: list[PatchRecord] = field(default_factory=list)
+    rollback_results: list[PatchRecord] = field(default_factory=list)
     fixes_applied: list[str] = field(default_factory=list)
     verifications: list[Verification] = field(default_factory=list)
     resolved_findings: list[str] = field(default_factory=list)

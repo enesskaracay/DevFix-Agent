@@ -61,6 +61,198 @@ def test_live_agent_calls_tools_and_evaluates_results_before_next_tool(tmp_path,
     assert any(proposal.file_path == "requirements.txt" for proposal in report.proposals)
 
 
+def test_ai_patch_is_preview_only_without_explicit_apply_flag(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Use the observed expected value.",
+            },
+        ),)),
+        AgentTurn(text="The value assignment should be changed."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider).run(error_text="Incorrect value")
+
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    assert report.ai_changes[0].status == "proposed"
+    assert "-value = 1" in report.ai_changes[0].diff
+    assert "+value = 2" in report.ai_changes[0].diff
+    assert any("prepared but not applied" in item for item in report.unresolved)
+
+
+def test_ai_patch_applies_only_with_explicit_opt_in_and_verifies_approved_command(tmp_path, monkeypatch):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, command: (calls.append(command) or 0, "1 passed", ""),
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Fix the observed wrong value.",
+            },
+        ),)),
+        AgentTurn(text="The one-line value change is ready for verification."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        apply_ai_fixes=True,
+    ).run(commands=["python -m pytest"])
+
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+    assert report.ai_changes[0].status == "applied"
+    assert report.verifications and report.verifications[0].resolved
+    assert calls == ["python -m pytest"]
+
+
+def test_ai_patch_verification_failure_rolls_back_agent_change(tmp_path, monkeypatch):
+    target = tmp_path / "app.py"
+    original = "value = 1\n"
+    target.write_text(original, encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, command: (calls.append(command) or 1, "", "still failing"),
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Attempt the focused correction.",
+            },
+        ),)),
+        AgentTurn(text="The correction needs a failing approved check to confirm it."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        apply_ai_fixes=True,
+    ).run(commands=["python -m pytest"])
+
+    assert target.read_text(encoding="utf-8") == original
+    assert report.ai_changes[0].status == "rolled_back"
+    assert report.rollback_results[0].status == "rolled_back"
+    assert report.verifications and not report.verifications[0].resolved
+    assert calls == ["python -m pytest", "python -m pytest"]
+
+
+def test_ai_patch_mode_without_command_never_runs_project_commands(tmp_path, monkeypatch):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("no target command was approved")),
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Prepare the reviewed change.",
+            },
+        ),)),
+        AgentTurn(text="The patch is staged for preview."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        apply_ai_fixes=True,
+    ).run(error_text="Fix the incorrect value.")
+
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+    assert not report.verifications
+    assert any("not verified because no command was supplied" in item for item in report.unresolved)
+    assert any("No verification command was supplied" in item for item in report.limitations)
+
+
+def test_invalid_ai_patch_is_reported_with_rejection_reason(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 99",
+                "new_text": "value = 2",
+                "rationale": "Attempt an invalid context.",
+            },
+        ),)),
+        AgentTurn(text="A patch could not be prepared from the current content."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider, apply_ai_fixes=True).run(
+        error_text="Change a value."
+    )
+
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
+    assert report.ai_changes[0].status == "rejected"
+    assert "match exactly once" in report.ai_changes[0].message
+    assert any("AI patch rejected" in item for item in report.unresolved)
+
+
+def test_ai_patch_rejects_file_changed_after_model_preview(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    class ConcurrentEditProvider(ScriptedLiveProvider):
+        def chat(self, messages, tools, timeout):
+            if len(self.histories) == 2:
+                target.write_text("user edit after preview\n", encoding="utf-8")
+            return super().chat(messages, tools, timeout)
+
+    provider = ConcurrentEditProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Prepare before checking the snapshot.",
+            },
+        ),)),
+        AgentTurn(text="The patch is ready."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider, apply_ai_fixes=True).run(
+        error_text="Change the value."
+    )
+
+    assert target.read_text(encoding="utf-8") == "user edit after preview\n"
+    assert report.ai_changes[0].status == "rejected"
+    assert "changed after" in report.ai_changes[0].message
+
+
 def test_model_hypothesis_with_successful_compose_config_remains_unresolved(tmp_path, monkeypatch):
     (tmp_path / "compose.yaml").write_text(
         "services:\n"

@@ -14,11 +14,13 @@ from .models import (
     Evidence,
     Finding,
     FixProposal,
+    PatchRecord,
     Report,
     ToolCall,
     ToolUse,
 )
 from .providers import LLMProvider, ProviderError
+from .patching import PatchManager
 from .tools import ToolError, ToolManager, redact
 from .verification import Verifier
 
@@ -41,6 +43,10 @@ Separate directly observed facts from hypotheses and verified conclusions. A Mod
 message alone does not prove an installed package is missing; inspect the traceback source, and
 do not claim the package is unavailable when source code explicitly raises that exception.
 Use propose_fix only to prepare a small, project-relative, reviewable proposal; it never edits.
+Use prepare_code_change to prepare a unique-context text replacement and inspect its unified diff.
+This tool only stages a preview. DevFix writes an AI patch only when the CLI explicitly receives
+--apply-ai-fixes; --fix remains limited to the existing dependency and environment-template fixes.
+Never include <redacted> values or guess redacted file content in a patch.
 Before the final response, use report_hypothesis for each actionable unverified diagnosis,
 citing successful evidence tool names. Every such entry is explicitly unverified and remains
 unresolved until independently validated. For Compose, distinguish config validation from
@@ -63,6 +69,7 @@ class Agent:
         max_steps: int = 8,
         agent_timeout: int = 180,
         python_executable: str | None = None,
+        apply_ai_fixes: bool = False,
     ):
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -73,6 +80,7 @@ class Agent:
         self.project = str(Path(project).expanduser().resolve())
         self.provider = provider
         self.fix_mode = fix_mode
+        self.apply_ai_fixes = apply_ai_fixes
         self.max_attempts = max_attempts
         self.max_steps = max_steps
         self.agent_timeout = agent_timeout
@@ -106,7 +114,8 @@ class Agent:
         project_metadata = analyzer.metadata()
         project_metadata["python_executable"] = str(self.tools.python_executable)
         report.project_metadata = project_metadata
-        toolbox = AgentToolbox(self.tools, approved_commands=commands)
+        patch_manager = PatchManager(self.tools.project_root)
+        toolbox = AgentToolbox(self.tools, approved_commands=commands, patch_manager=patch_manager)
         command_outputs: list[tuple[str, int, str, str]] = []
         if self.provider.is_live:
             self._run_agent(safe_error_text, commands, toolbox, report, command_outputs)
@@ -134,6 +143,26 @@ class Agent:
         )
         report.findings.extend(findings)
         self._capture_unstructured_model_hypothesis(report)
+        report.ai_changes.extend(
+            PatchRecord(
+                file_path=patch.file_path,
+                rationale=patch.rationale,
+                diff=patch.diff,
+                status=patch.status,
+                message=patch.message,
+            )
+            for patch in patch_manager.prepared
+        )
+        report.ai_changes.extend(
+            PatchRecord(
+                file_path=result.file_path,
+                rationale="",
+                diff="",
+                status=result.status,
+                message=result.message,
+            )
+            for result in patch_manager.rejections
+        )
         report.proposals.extend(proposals)
         report.proposals.extend(toolbox.fix_proposals)
         if any(code == 0 for _command, code, _stdout, _stderr in command_outputs):
@@ -159,6 +188,20 @@ class Agent:
         if self.fix_mode:
             report.fixes_applied, fix_errors = self._apply_safe_fixes(report.proposals)
             report.limitations.extend(fix_errors)
+        if self.apply_ai_fixes:
+            if not patch_manager.prepared:
+                report.limitations.append("AI fix mode was enabled, but the model prepared no applicable code changes.")
+            else:
+                apply_results = patch_manager.apply()
+                self._update_patch_records(report.ai_changes, apply_results)
+                if any(result.status == "rejected" for result in apply_results):
+                    report.limitations.extend(
+                        f"AI patch rejected for {result.file_path}: {result.message}"
+                        for result in apply_results
+                    )
+        if self.fix_mode or (self.apply_ai_fixes and any(
+            patch.status == "applied" for patch in patch_manager.prepared
+        )):
             if not commands:
                 report.limitations.append(
                     "No verification command was supplied; DevFix does not discover or run project tests automatically."
@@ -169,6 +212,28 @@ class Agent:
             ).verify(commands, command_outputs, report.findings)
             if any(not verification.resolved for verification in report.verifications):
                 self._reinvestigate_failures(report)
+                if self.apply_ai_fixes:
+                    rollback = patch_manager.undo_latest(patch_manager.last_batch_id)
+                    report.rollback_results.extend(
+                        PatchRecord(
+                            file_path=result.file_path,
+                            rationale="Automatic rollback after failed verification.",
+                            diff="",
+                            status=result.status,
+                            message=result.message,
+                        )
+                        for result in rollback
+                    )
+                    if all(result.status == "rolled_back" for result in rollback):
+                        for patch in report.ai_changes:
+                            if patch.status == "applied":
+                                patch.status = "rolled_back"
+                                patch.message = "Automatically rolled back because verification failed."
+                    else:
+                        report.limitations.extend(
+                            f"AI patch rollback requires attention ({result.status}): {result.message}"
+                            for result in rollback
+                        )
         elif not commands:
             report.limitations.append(
                 "No check command was supplied; DevFix does not discover or run project tests automatically."
@@ -211,7 +276,34 @@ class Agent:
             )
         elif report.agent_status == "unavailable":
             report.unresolved.append("Live AI investigation was unavailable.")
+        for change in report.ai_changes:
+            if change.status == "proposed":
+                report.unresolved.append(
+                    f"AI patch was prepared but not applied: {change.file_path}"
+                )
+            elif change.status in {"rejected", "partial_failure"}:
+                report.unresolved.append(
+                    f"AI patch {change.status} for {change.file_path}: {change.message}"
+                )
+            elif change.status == "applied" and not commands:
+                report.unresolved.append(
+                    f"AI patch was applied but not verified because no command was supplied: {change.file_path}"
+                )
+        for result in report.rollback_results:
+            if result.status not in {"rolled_back"}:
+                report.unresolved.append(
+                    f"AI patch rollback {result.status} for {result.file_path}: {result.message}"
+                )
         return report, report.agent_summary
+
+    @staticmethod
+    def _update_patch_records(records: list[PatchRecord], results: list[Any]) -> None:
+        by_path = {item.file_path: item for item in records}
+        for result in results:
+            record = by_path.get(result.file_path)
+            if record is not None:
+                record.status = result.status
+                record.message = result.message
 
     def _run_agent(
         self,
