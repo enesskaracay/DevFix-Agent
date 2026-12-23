@@ -1,4 +1,4 @@
-# DevFix Agent
+# DevFix Agent v0.1.0
 
 [![Tests](https://github.com/enesskaracay/DevFix-Agent/actions/workflows/tests.yml/badge.svg)](https://github.com/enesskaracay/DevFix-Agent/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -85,7 +85,7 @@ devfix --help
 Windows PowerShell:
 
 ```powershell
-.venv\Scripts\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[test]"
 devfix --help
 ```
@@ -114,7 +114,13 @@ Run an explicit, allowlisted diagnostic command, also in read-only mode. DevFix 
 devfix /path/to/project --command "python -m pytest" --provider deterministic
 ```
 
-Python commands use the interpreter running DevFix by default; DevFix does not guess which environment belongs to the inspected project. Select the target project's interpreter explicitly when needed. Relative `--python` paths resolve from the selected project root:
+For the PowerShell examples below, set `$demo` to the existing target project directory:
+
+```powershell
+$demo = (Resolve-Path .\demo).Path
+```
+
+Python commands use the interpreter running DevFix by default; DevFix does not guess which environment belongs to the inspected project. Select the target project's interpreter explicitly when needed. A relative `--python` path is resolved from the selected project root, while an absolute path is used directly. The selected path must identify an existing interpreter file; it may be outside the project directory. This selects the interpreter for `python`, `pytest`, and `pip check` commands, but does not change the project-root boundary for DevFix's file tools:
 
 ```powershell
 devfix $demo --python .venv\Scripts\python.exe `
@@ -126,6 +132,13 @@ devfix $demo --python .venv\Scripts\python.exe `
 devfix ./demo --python .venv/bin/python \
   --command "python -m pytest" \
   --provider deterministic
+```
+
+An absolute interpreter path is also supported:
+
+```powershell
+devfix $demo --python "C:\Python312\python.exe" `
+  --command "python -m unittest" --provider deterministic
 ```
 
 The configured interpreter is invoked by its full path, avoiding platform-dependent lookup of a bare `python` name. `pytest` and `pip check` commands are also routed through that interpreter.
@@ -190,7 +203,7 @@ A `ModuleNotFoundError` string alone is not proof that a dependency is absent. D
 
 Likewise, a `KeyError` naming something like `DATABASE_URL` alone does not prove an environment variable is missing. DevFix only confirms a Python environment-variable issue when a failed approved check and traceback source show access through `os.environ`, `os.getenv`, or an equivalent supported pattern. Compose's explicit “required variable is missing” command output is treated as direct evidence. A generic connection-refused message in a Compose project is reported as a hypothesis because it does not identify whether the service, hostname, network, or startup state is responsible.
 
-The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, separates evidence-based diagnostics from evidence-linked model hypotheses, and gives an overall outcome. A passing command confirms only that command; it does not establish that every project issue is resolved. In particular, `docker compose config --quiet` validates Compose configuration but does not start containers or establish service health. Model hypotheses remain unresolved until independently validated. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
+The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, separates observed symptoms from evidence-linked model hypotheses, and gives an overall outcome. A matching observed failure can be marked resolved after its approved command passes verification, while a model hypothesis about the root cause remains separately unresolved unless independently established. Applied and rolled-back patch states are reported distinctly. A passing command confirms only that command; it does not establish that every project issue is resolved. In particular, `docker compose config --quiet` validates Compose configuration but does not start containers or establish service health. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
 
 **Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
 
@@ -265,7 +278,7 @@ python -m pip install -e ".[test]"
 python -m pytest
 ```
 
-The automated suite uses mocked provider responses and temporary projects. It requires no paid API key, live model, Ollama daemon, or Docker daemon. Mocked responses verify protocol conversion and agent control flow, not the diagnostic quality of a real model. These are DevFix's own tests; DevFix does not automatically discover or execute tests in a project being inspected.
+The automated suite uses mocked provider responses and temporary projects. It requires no paid API key, live model, Ollama daemon, or Docker daemon. Mocked responses verify protocol conversion and agent control flow, not the diagnostic quality of a real model. Subprocess scenarios exercise Python behavior in temporary fixtures, but do not constitute a live Gemini, Docker, or cross-platform Windows run. These are DevFix's own tests; DevFix does not automatically discover or execute tests in a project being inspected.
 
 The example projects under `examples/` are exercised by the integration tests. In particular, the dependency fix example demonstrates that a passing test after a manifest edit is **not** reported as proof that an unavailable package is installed. Coverage includes:
 
@@ -289,7 +302,7 @@ The example projects under `examples/` are exercised by the integration tests. I
 - tool boundary rejection and non-applying model fix proposals;
 - Gemini API request/schema/signature handling, retry/backoff behavior, and permanent/transient HTTP errors, with no real credentials.
 
-GitHub Actions is configured to run the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request. CI results for a commit are visible on its GitHub Actions checks; older successful checks do not validate later, unpushed changes.
+GitHub Actions is configured to run the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request. This is the CI-tested matrix for v0.1.0. A workflow blocked before its jobs start is not a passing CI result; check the exact commit's Actions run before treating CI as verified.
 
 ### User-reported Windows manual test (not independently reproduced)
 
@@ -307,7 +320,7 @@ DevFix Agent Report
   Evidence (command/log output): No module named 'yaml'
 ```
 
-For an actual missing import, run the project's failing check in fix mode with its intended interpreter:
+For an actual missing import, run the project's failing check in fix mode with its intended interpreter. In these examples, `$demo` / `./demo` is the selected target-project directory:
 
 ```powershell
 devfix $demo --python .venv\Scripts\python.exe `
@@ -317,8 +330,18 @@ devfix $demo --python .venv\Scripts\python.exe `
 If DevFix adds `PyYAML` to `requirements.txt`, that only changes the manifest. Install it into the same environment and rerun verification yourself:
 
 ```powershell
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-devfix $demo --python .venv\Scripts\python.exe `
+$projectPython = Join-Path $demo ".venv\Scripts\python.exe"
+& $projectPython -m pip install -r (Join-Path $demo "requirements.txt")
+devfix $demo --python $projectPython `
+  --command "python -m pytest"
+```
+
+Linux:
+
+```bash
+project_python="$PWD/demo/.venv/bin/python"
+"$project_python" -m pip install -r "$PWD/demo/requirements.txt"
+devfix "$PWD/demo" --python "$project_python" \
   --command "python -m pytest"
 ```
 
@@ -339,8 +362,8 @@ Compose findings distinguish configuration acceptance from runtime health. A suc
 - First-release diagnostics prioritize Python projects and Docker Compose.
 - `--fix` remains limited to dependency declarations and environment templates; AI patches require a separate explicit opt-in and are restricted to supported text files.
 - Live investigation depends on the chosen model's tool-calling support, connectivity, quota, and quality. Deterministic mode uses signatures and parses Python project TOML; it does not infer every project-specific cause.
-- Docker daemon availability and containers are not emulated by tests.
-- Docker daemon information was available during Stage 2, but this environment had no Docker Compose plugin or standalone `docker-compose`; no live Compose command or container scenario could be run.
+- Automated tests do not emulate a Docker daemon or start containers. They cover Compose manifest/log inspection and diagnostic classification; those tests are not live Compose validation.
+- No live Docker/container validation is claimed for this release. A user's explicitly approved `docker compose config`, `ps`, or `logs` command requires a working Docker Compose installation and, where applicable, accessible project resources.
 - Compose connectivity is diagnosed from provided logs or output; the agent does not start or mutate containers.
 - DevFix never discovers or runs project tests automatically. A relevant command must be explicitly supplied with `--command`; without one, verification is not run.
 - An unresolved, unrecognized, or unverified failure is not reported as resolved.
