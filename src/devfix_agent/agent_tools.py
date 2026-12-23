@@ -287,8 +287,16 @@ class AgentToolbox:
     @staticmethod
     def _require_keys(arguments: dict[str, Any], required: set[str], optional: set[str] | None = None) -> None:
         optional = optional or set()
-        if not required.issubset(arguments) or not set(arguments).issubset(required | optional):
-            raise ToolError("Unexpected or missing tool arguments")
+        provided = set(arguments)
+        missing = sorted(required - provided)
+        unexpected = sorted(provided - required - optional)
+        if missing or unexpected:
+            details = []
+            if missing:
+                details.append(f"missing required argument(s): {', '.join(missing)}")
+            if unexpected:
+                details.append(f"unexpected argument(s): {', '.join(unexpected)}")
+            raise ToolError("; ".join(details))
 
     @staticmethod
     def _json(value: Any) -> str:

@@ -67,6 +67,18 @@ def test_toolbox_only_offers_and_runs_explicitly_approved_commands(tmp_path, mon
     assert called == ["python -m pytest"]
 
 
+def test_patch_tool_explains_missing_arguments(tmp_path):
+    toolbox = AgentToolbox(ToolManager(tmp_path))
+
+    result, succeeded = toolbox.execute(ToolCall(
+        "prepare_code_change",
+        {"file_path": "app.py", "old_text": "old", "new_text": "new"},
+    ))
+
+    assert not succeeded
+    assert "missing required argument(s): rationale" in result
+
+
 def test_propose_fix_is_stored_as_manual_review_only(tmp_path):
     toolbox = AgentToolbox(ToolManager(tmp_path))
     result, succeeded = toolbox.execute(ToolCall(

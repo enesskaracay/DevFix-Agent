@@ -101,14 +101,20 @@ class PatchManager:
             raise ToolError("Patch context, replacement, or rationale is empty or exceeds its size limit")
         if _REDACTED_MARKER.search(old_text) or _REDACTED_MARKER.search(new_text):
             raise ToolError("Patch contains a redaction marker; redacted values must never be written")
-        if content.count(old_text) != 1:
+        normalized_content, source_offsets = _normalize_newlines_with_offsets(content)
+        normalized_old = _normalize_newlines(old_text)
+        if normalized_content.count(normalized_old) != 1:
             raise ToolError("Patch context must match exactly once in the current file")
 
         newline = "\r\n" if "\r\n" in content else "\n"
         normalized_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
         if newline == "\r\n":
             normalized_new = normalized_new.replace("\n", "\r\n")
-        updated_text = content.replace(old_text, normalized_new, 1)
+        match_start = normalized_content.index(normalized_old)
+        match_end = match_start + len(normalized_old)
+        source_start = source_offsets[match_start]
+        source_end = source_offsets[match_end]
+        updated_text = content[:source_start] + normalized_new + content[source_end:]
         if updated_text == content:
             raise ToolError("Patch does not change the file")
         updated = updated_text.encode("utf-8")
@@ -464,3 +470,25 @@ class PatchManager:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _normalize_newlines_with_offsets(text: str) -> tuple[str, list[int]]:
+    normalized = []
+    offsets = [0]
+    index = 0
+    while index < len(text):
+        if text[index] == "\r":
+            if index + 1 < len(text) and text[index + 1] == "\n":
+                index += 2
+            else:
+                index += 1
+            normalized.append("\n")
+        else:
+            normalized.append(text[index])
+            index += 1
+        offsets.append(index)
+    return "".join(normalized), offsets

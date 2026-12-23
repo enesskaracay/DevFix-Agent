@@ -1,6 +1,9 @@
+import pytest
+
 from devfix_agent.cli import format_report
 from devfix_agent.models import AgentTurn, ConversationMessage, ToolCall
 from devfix_agent.orchestrator import Agent
+from devfix_agent.patching import PatchManager
 from devfix_agent.providers import LLMProvider, ProviderError
 from devfix_agent.tools import ToolManager
 
@@ -85,6 +88,89 @@ def test_ai_patch_is_preview_only_without_explicit_apply_flag(tmp_path):
     assert "-value = 1" in report.ai_changes[0].diff
     assert "+value = 2" in report.ai_changes[0].diff
     assert any("prepared but not applied" in item for item in report.unresolved)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_ai_patch_unittest_verification_and_undo_preserve_line_endings(tmp_path, newline):
+    original = f"def calculate(a, b):{newline}    return a - b{newline}"
+    app = tmp_path / "app.py"
+    app.write_bytes(original.encode("utf-8"))
+    (tmp_path / "test_app.py").write_text(
+        "import unittest\n"
+        "from app import calculate\n\n"
+        "class CalculateTests(unittest.TestCase):\n"
+        "    def test_adds_values(self):\n"
+        "        self.assertEqual(calculate(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall(
+            "run_check",
+            {"command": "python -m unittest"},
+        ),)),
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "def calculate(a, b):\n    return a - b",
+                "new_text": "def calculate(a, b):\n    return a + b  # verified fix",
+                "rationale": "The explicitly approved unittest expects addition.",
+            },
+        ),)),
+        AgentTurn(text="The focused change is ready for the approved unittest check."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        apply_ai_fixes=True,
+        max_attempts=1,
+    ).run(commands=["python -m unittest"])
+
+    assert report.tool_uses[0].succeeded
+    assert '"exit_code": 1' in report.tool_uses[0].result
+    assert report.ai_changes[0].status == "applied"
+    assert report.verifications[0].exit_code == 0
+    assert app.read_bytes() == original.replace(
+        "a - b", "a + b  # verified fix"
+    ).encode("utf-8")
+
+    undo_results = PatchManager(tmp_path).undo_latest()
+
+    assert undo_results[0].status == "rolled_back"
+    assert app.read_bytes() == original.encode("utf-8")
+    code, _stdout, _stderr = ToolManager(tmp_path).run("python -m unittest")
+    assert code == 1
+
+
+def test_failed_patch_argument_attempt_can_be_corrected_within_tool_limit(tmp_path):
+    (tmp_path / "app.py").write_text("value = 1\n", encoding="utf-8")
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {"file_path": "app.py", "old_text": "value = 1", "new_text": "value = 2"},
+        ),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Retry with the required rationale field.",
+            },
+        ),)),
+        AgentTurn(text="The corrected patch is ready."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider, max_steps=3).run(error_text="Change the value.")
+
+    assert len(report.tool_uses) == 3
+    assert not report.tool_uses[1].succeeded
+    assert "missing required argument(s): rationale" in report.tool_uses[1].result
+    assert report.tool_uses[2].succeeded
+    assert any(change.status == "proposed" for change in report.ai_changes)
 
 
 def test_ai_patch_applies_only_with_explicit_opt_in_and_verifies_approved_command(tmp_path, monkeypatch):

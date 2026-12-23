@@ -33,6 +33,37 @@ def test_patch_applies_with_existing_line_endings_and_builds_unified_diff(tmp_pa
         tools.read_text(".devfix-agent/undo.json")
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_lf_patch_context_matches_and_preserves_file_newlines(tmp_path, newline):
+    target = tmp_path / "app.py"
+    original = f"def calculate(a, b):{newline}    return a - b{newline}"
+    target.write_bytes(original.encode("utf-8"))
+    manager = PatchManager(tmp_path)
+    manager.mark_inspected("app.py")
+
+    patch = manager.prepare(
+        "app.py",
+        "def calculate(a, b):\n    return a - b",
+        "def calculate(a, b):\n    return a + b",
+        "Use addition, as required by the observed test.",
+    )
+
+    assert patch.updated.decode("utf-8") == original.replace("a - b", "a + b")
+    assert ("\r\n" in patch.updated.decode("utf-8")) is (newline == "\r\n")
+
+
+def test_line_ending_normalization_does_not_allow_ambiguous_patch_context(tmp_path):
+    target = tmp_path / "app.py"
+    target.write_bytes(b"value = 1\r\nvalue = 1\r\n")
+    manager = PatchManager(tmp_path)
+    manager.mark_inspected("app.py")
+
+    with pytest.raises(ToolError, match="match exactly once"):
+        manager.prepare("app.py", "value = 1\n", "value = 2\n", "Change a duplicated value.")
+
+    assert target.read_bytes() == b"value = 1\r\nvalue = 1\r\n"
+
+
 def test_patch_requires_target_to_be_read_first(tmp_path):
     (tmp_path / "app.py").write_text("value = 1\n", encoding="utf-8")
     manager = PatchManager(tmp_path)
