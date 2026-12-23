@@ -77,6 +77,7 @@ class Agent:
         commands = list(dict.fromkeys(commands or []))
         safe_error_text = redact(error_text)
         report = Report(project=self.project)
+        report.approved_commands = [redact(command) for command in commands]
         has_input = bool(safe_error_text.strip()) or bool(commands)
         if not has_input:
             report.agent_status = "insufficient_input"
@@ -131,12 +132,20 @@ class Agent:
         if self.fix_mode:
             report.fixes_applied, fix_errors = self._apply_safe_fixes(report.proposals)
             report.limitations.extend(fix_errors)
+            if not commands:
+                report.limitations.append(
+                    "No verification command was supplied; DevFix does not discover or run project tests automatically."
+                )
             report.verifications, report.resolved_findings = Verifier(
                 self.tools,
                 max_attempts=self.max_attempts,
             ).verify(commands, command_outputs, report.findings)
             if any(not verification.resolved for verification in report.verifications):
                 self._reinvestigate_failures(report)
+        elif not commands:
+            report.limitations.append(
+                "No check command was supplied; DevFix does not discover or run project tests automatically."
+            )
 
         resolved = set(report.resolved_findings)
         report.unresolved = [
@@ -144,6 +153,23 @@ class Agent:
             for finding in report.findings
             if finding.title not in resolved
         ]
+        attempted_checks = {
+            use.arguments.get("command")
+            for use in report.tool_uses
+            if use.name == "run_check"
+        }
+        attempted_checks.update(verification.command for verification in report.verifications)
+        for command in report.approved_commands:
+            if command not in attempted_checks:
+                report.unresolved.append(f"Approved check was not run: {command}")
+        for use in report.tool_uses:
+            command = use.arguments.get("command")
+            if (
+                use.name == "run_check"
+                and not use.succeeded
+                and command in report.approved_commands
+            ):
+                report.unresolved.append(f"Approved check could not be run: {command}")
         if report.agent_status == "incomplete_no_tools":
             report.unresolved.append(
                 "AI investigation ended without using any project evidence tools."

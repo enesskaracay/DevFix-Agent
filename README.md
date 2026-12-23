@@ -15,7 +15,7 @@ It is not a chatbot or an explanation-only wrapper. It examines project files an
 - **Scoped fixes:** updates `requirements.txt` or creates `.env.example`; unsafe or ambiguous changes remain proposals.
 - **Controlled tools:** the live model can inspect project metadata, list/search/read project files, inspect Compose configuration, run only an exact command supplied by the user, and record a non-applying fix proposal. Commands use `shell=False`, diagnostic-only subcommands, timeouts, and project-root path checks.
 - **Explicit Python environment:** Python, pytest, and pip checks run through DevFix's current interpreter by default; `--python` selects a project interpreter explicitly.
-- **Bounded verification:** reruns the same explicitly supplied command (or discovered pytest suite in fix mode) and stops after a configurable retry limit.
+- **Explicit, bounded verification:** runs only commands the user supplied with `--command`; after a fix, it reruns those commands up to a configurable retry limit. It never discovers or runs project tests automatically.
 - **Provider-independent tool-calling layer:** Gemini is the default live agent; Ollama and OpenAI-compatible endpoints also support tool calling. Deterministic mode remains available for offline, rules-only analysis and tests.
 - **Terminal and JSON reports:** plain text for people and structured JSON for automation.
 - **Secret redaction:** obvious API keys, passwords, secrets, tokens, and authorization values are redacted.
@@ -106,7 +106,7 @@ Analyze a log file located inside the selected project directory (the path is re
 devfix /path/to/project --log ./error.log --provider deterministic
 ```
 
-Run an explicit, allowlisted diagnostic command, also in read-only mode:
+Run an explicit, allowlisted diagnostic command, also in read-only mode. DevFix does not discover tests or run a check unless you provide it with `--command`:
 
 ```bash
 devfix /path/to/project --command "python -m pytest" --provider deterministic
@@ -135,7 +135,7 @@ devfix /path/to/project --command "docker compose config --quiet" --provider det
 devfix /path/to/project --command "docker compose ps" --provider deterministic
 ```
 
-Repeat commands and run bounded verification after a fix:
+Repeat explicit commands and run bounded verification after a fix:
 
 ```bash
 devfix /path/to/project \
@@ -163,6 +163,8 @@ It does not install dependencies, delete files, overwrite existing source files,
 Each proposal displays a change preview. A passing command only resolves a finding when that same command previously failed with matching diagnostic evidence and the failure signature is absent on rerun. A successful but unrelated test run does not resolve a supplied log error. Failed verification output is analyzed again using the updated project metadata; any alternative change is presented for review rather than applied automatically. When no relevant verification command is available, the report leaves the finding unresolved.
 
 A `ModuleNotFoundError` string alone is not proof that a dependency is absent. DevFix requires a failing approved command and a matching import statement in traceback source before confirming this diagnosis or automatically editing `requirements.txt`. If project source explicitly raises `ModuleNotFoundError`, or the required evidence is unavailable, the report labels the cause as a hypothesis and does not apply a dependency fix. A manifest edit does not install the package: install dependencies into the selected interpreter yourself, then rerun the failing check. Until that rerun passes, DevFix leaves the failure unresolved.
+
+The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, labels the model narrative separately from structured findings, and gives an overall outcome. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
 
 **Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
 
@@ -235,7 +237,7 @@ python -m pip install -e ".[test]"
 python -m pytest
 ```
 
-The automated suite uses mocked provider responses and temporary projects. It requires no paid API key, live model, Ollama daemon, or Docker daemon. Mocked responses verify protocol conversion and agent control flow, not the diagnostic quality of a real model.
+The automated suite uses mocked provider responses and temporary projects. It requires no paid API key, live model, Ollama daemon, or Docker daemon. Mocked responses verify protocol conversion and agent control flow, not the diagnostic quality of a real model. These are DevFix's own tests; DevFix does not automatically discover or execute tests in a project being inspected.
 
 The example projects under `examples/` are exercised by the integration tests. In particular, the dependency fix example demonstrates that a passing test after a manifest edit is **not** reported as proof that an unavailable package is installed. Coverage includes:
 
@@ -250,12 +252,17 @@ The example projects under `examples/` are exercised by the integration tests. I
 - isolated real missing-dependency example with limited manifest fix and expected failed re-verification until installation;
 - selected-interpreter routing and explicit source raises not being treated as confirmed missing packages;
 - unresolved-failure reporting;
+- no automatic test discovery or execution when the user supplies no `--command`;
 - deterministic-provider end-to-end CLI behavior, including an installed CLI subprocess;
 - model tool selection, tool-result follow-up, malformed/unavailable model responses, and investigation limits;
 - tool boundary rejection and non-applying model fix proposals;
 - Gemini API request/response handling and quota errors, with no real credentials.
 
 GitHub Actions is configured to run the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request. CI results for a commit are visible on its GitHub Actions checks; older successful checks do not validate later, unpushed changes.
+
+### User-reported Windows manual test (not independently reproduced)
+
+The user reported trying a temporary Python project with the live Gemini provider and an explicitly supplied `python -m unittest` check. Gemini inspected the project files and failing unittest output. With `--fix`, DevFix appended `PyYAML` to that project's `requirements.txt`; it did not install the package, so the verification rerun remained failed and unresolved. The user then installed PyYAML manually and ran unittest from the terminal, where it passed. This is a report of the user's manual test, not a live test performed by the maintainers or an automated test result.
 
 ## Real Usage Example
 
@@ -301,7 +308,7 @@ With a live provider, the model may inspect the Compose files and select the app
 - Live investigation depends on the chosen model's tool-calling support, connectivity, quota, and quality. Deterministic mode uses signatures and parses Python project TOML; it does not infer every project-specific cause.
 - Docker daemon availability and containers are not emulated by tests.
 - Compose connectivity is diagnosed from provided logs or output; the agent does not start or mutate containers.
-- The agent cannot verify a fix unless a relevant allowed command is supplied or pytest is discoverable in fix mode.
+- DevFix never discovers or runs project tests automatically. A relevant command must be explicitly supplied with `--command`; without one, verification is not run.
 - An unresolved, unrecognized, or unverified failure is not reported as resolved.
 - The command runner is not an operating-system sandbox; test code inherits the invoking user's filesystem and process permissions.
 - Best-effort redaction can miss secrets. A live provider receives the diagnostic evidence and requested file/command output described above; inspect the data and provider terms before use.

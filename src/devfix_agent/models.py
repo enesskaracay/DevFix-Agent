@@ -89,6 +89,7 @@ class Report:
     resolved_findings: list[str] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
+    approved_commands: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)

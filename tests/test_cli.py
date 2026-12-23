@@ -25,7 +25,7 @@ def test_cli_json_missing_dependency(tmp_path, capsys):
     assert payload["project_metadata"]["requirements.txt"] == {"dependency_count": 1}
 
 
-def test_cli_fix_mode(tmp_path, monkeypatch):
+def test_cli_fix_mode(tmp_path, monkeypatch, capsys):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
     source = tmp_path / "app.py"
     source.write_text("import yaml\n", encoding="utf-8")
@@ -49,6 +49,11 @@ def test_cli_fix_mode(tmp_path, monkeypatch):
         "deterministic",
     ])
     assert "PyYAML" in (tmp_path / "requirements.txt").read_text(encoding="utf-8")
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "Status: applied as a file edit only" in output
+    assert "this does not install packages" in output
+    assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
 
 
 def test_cli_rejects_log_outside_project(tmp_path, tmp_path_factory, capsys):
@@ -83,6 +88,7 @@ def test_no_evidence_cli_does_not_return_success(tmp_path, capsys):
     output = capsys.readouterr()
     assert code == 2
     assert "No error text, project log, or approved check command" in output.out
+    assert "None; no project checks were discovered or run." in output.out
 
 
 def test_installed_module_cli_runs_in_a_subprocess(tmp_path):
@@ -135,3 +141,57 @@ def test_cli_accepts_project_relative_python_interpreter(tmp_path, monkeypatch, 
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
     assert payload["project_metadata"]["python_executable"] == str(interpreter.absolute())
+
+
+def test_terminal_report_distinguishes_unrun_check_proposal_and_unverified_outcome(tmp_path, capsys):
+    (tmp_path / "app.py").write_text("import yaml\n", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
+    (tmp_path / "test_example.py").write_text(
+        "import unittest\n"
+        "import app\n"
+        "class ExampleTest(unittest.TestCase):\n"
+        "    def test_example(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    code = main([
+        str(tmp_path),
+        "--error",
+        f'Traceback: File "{tmp_path / "app.py"}", line 1, in <module>\n'
+        "ModuleNotFoundError: No module named 'yaml'",
+        "--command",
+        "python -m unittest",
+        "--provider",
+        "deterministic",
+    ])
+    output = capsys.readouterr().out
+
+    assert code == 1
+    assert "User-approved checks:" in output
+    assert 'run_check({"command": "python -m unittest"}) [failed (exit 1)]' in output
+    assert "python -m unittest: failed (exit 1)." in output
+    assert "Status: not applied; use --fix" in output
+    assert "File changes applied" in output
+    assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
+
+
+def test_terminal_report_marks_an_explicit_passing_check(tmp_path, capsys):
+    (tmp_path / "test_example.py").write_text(
+        "import unittest\n"
+        "class ExampleTest(unittest.TestCase):\n"
+        "    def test_example(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    code = main([
+        str(tmp_path),
+        "--command",
+        "python -m unittest",
+        "--provider",
+        "deterministic",
+    ])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "python -m unittest: passed (exit 0)." in output
+    assert "Overall outcome: CHECKS PASSED; NO UNRESOLVED FINDINGS" in output

@@ -11,6 +11,30 @@ def test_readonly_does_not_write(tmp_path):
     assert not report.fixes_applied
 
 
+def test_no_command_means_no_test_discovery_or_execution(tmp_path, monkeypatch):
+    (tmp_path / "test_example.py").write_text(
+        "raise AssertionError('must not run automatically')\n",
+        encoding="utf-8",
+    )
+    calls = []
+
+    def run(_tools, command):
+        calls.append(command)
+        raise AssertionError("DevFix must not discover or run project tests")
+
+    monkeypatch.setattr(ToolManager, "run", run)
+    report, _ = Agent(
+        str(tmp_path),
+        DeterministicProvider(),
+        fix_mode=True,
+    ).run(error_text="Unexpected failure")
+
+    assert calls == []
+    assert report.approved_commands == []
+    assert report.verifications == []
+    assert any("does not discover or run project tests automatically" in item for item in report.limitations)
+
+
 def test_fix_adds_missing_requirement_without_claiming_installation(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
     (tmp_path / "app.py").write_text("import yaml\n", encoding="utf-8")

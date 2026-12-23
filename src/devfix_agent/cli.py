@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from .models import Report
+from .models import FixProposal, Report, ToolUse
 from .orchestrator import Agent
 from .providers import ProviderError, create_provider
 from .tools import ToolError, ToolManager, redact
@@ -122,10 +122,46 @@ def format_report(report: Report, provider_summary: str) -> str:
     if report.tool_uses:
         for use in report.tool_uses:
             status = "ok" if use.succeeded else "rejected/failed"
+            if use.name == "run_check":
+                exit_code = _run_check_exit_code(use)
+                if exit_code is not None:
+                    result = "passed" if exit_code == 0 else "failed"
+                    status = f"{result} (exit {exit_code})"
+                elif not use.succeeded:
+                    status = "could not run"
+                else:
+                    status = "result unavailable"
             lines.append(f"- {use.name}({json.dumps(use.arguments, ensure_ascii=True)}) [{status}]")
             lines.append(f"  Result: {use.result[:1_200]}")
     else:
         lines.append("- No tools used.")
+
+    lines.extend(["", "User-approved checks:"])
+    if not report.approved_commands:
+        lines.append("- None; no project checks were discovered or run.")
+    else:
+        for command in report.approved_commands:
+            executions = [
+                use for use in report.tool_uses
+                if use.name == "run_check" and use.arguments.get("command") == command
+            ]
+            if not executions:
+                lines.append(f"- {command}: not run.")
+                continue
+            for execution in executions:
+                exit_code = _run_check_exit_code(execution)
+                if exit_code is None:
+                    lines.append(f"- {command}: result unavailable ({'ok' if execution.succeeded else 'failed'}).")
+                    continue
+                result = json.loads(execution.result)
+                outcome = "passed" if exit_code == 0 else "failed"
+                lines.append(f"- {command}: {outcome} (exit {exit_code}).")
+                output = "\n".join(
+                    text for text in (result.get("stdout"), result.get("stderr"))
+                    if isinstance(text, str) and text.strip()
+                )
+                if output:
+                    lines.append(f"  Output: {output[:800]}")
 
     lines.extend([
         "",
@@ -159,10 +195,17 @@ def format_report(report: Report, provider_summary: str) -> str:
         lines.append(f"  {proposal.description}")
         if proposal.patch is not None:
             lines.append(f"  Change preview: {proposal.patch.strip()}")
-        if not proposal.safe_to_apply:
+        if _proposal_was_applied(proposal, report.fixes_applied):
+            lines.append("  Status: applied as a file edit only; this does not install packages or apply a general code patch.")
+        elif not proposal.safe_to_apply:
             lines.append("  Status: proposed; requires manual review")
+        else:
+            lines.append("  Status: not applied; use --fix for supported edits or review the required manual action")
 
-    lines.extend(["", "Fixes applied:"])
+    lines.extend([
+        "",
+        "File changes applied (package installation and general AI patches are not performed):",
+    ])
     if not report.fixes_applied:
         lines.append("- None (read-only mode or no safe fix)." )
     else:
@@ -176,6 +219,11 @@ def format_report(report: Report, provider_summary: str) -> str:
         status = "PASSED" if verification.resolved else "FAILED"
         lines.append(f"- [{status}] {verification.command} (exit {verification.exit_code})")
         lines.append(f"  {verification.evidence}")
+        output = "\n".join(
+            text for text in (verification.stdout, verification.stderr) if text.strip()
+        )
+        if output:
+            lines.append(f"  Output: {output[:800]}")
 
     lines.extend(["", "Unresolved:"])
     if not report.unresolved:
@@ -183,6 +231,23 @@ def format_report(report: Report, provider_summary: str) -> str:
     else:
         for item in report.unresolved:
             lines.append(f"- {item}")
+    if report.unresolved:
+        outcome = "UNRESOLVED / NOT VERIFIED"
+    elif report.resolved_findings:
+        outcome = "ISSUE VERIFIED RESOLVED"
+    elif report.verifications and all(item.resolved for item in report.verifications):
+        outcome = "CHECKS PASSED; NO UNRESOLVED FINDINGS"
+    elif _successful_run_checks(report):
+        outcome = "CHECKS PASSED; NO UNRESOLVED FINDINGS"
+    elif report.approved_commands and any(
+        use.name == "run_check" for use in report.tool_uses
+    ):
+        outcome = "APPROVED CHECKS INCOMPLETE; NOT ALL COMMANDS PASSED"
+    elif not report.findings and not report.verifications:
+        outcome = "NO FINDING TO VERIFY; NO CHECK WAS RUN"
+    else:
+        outcome = "NO VERIFIED RESOLUTION"
+    lines.extend(["", f"Overall outcome: {outcome}"])
     if report.resolved_findings:
         lines.extend(["", "Verified resolved:"])
         lines.extend(f"- {title}" for title in report.resolved_findings)
@@ -194,3 +259,49 @@ def format_report(report: Report, provider_summary: str) -> str:
         for limitation in report.limitations:
             lines.append(f"- {limitation}")
     return "\n".join(lines)
+
+
+def _successful_run_checks(report: Report) -> bool:
+    if not report.approved_commands:
+        return False
+    for command in report.approved_commands:
+        executions = [
+            use for use in report.tool_uses
+            if use.name == "run_check" and use.arguments.get("command") == command
+        ]
+        if not executions:
+            return False
+        for use in executions:
+            if not use.succeeded:
+                return False
+            if _run_check_exit_code(use) != 0:
+                return False
+    return True
+
+
+def _run_check_exit_code(use: ToolUse) -> int | None:
+    try:
+        result = json.loads(use.result)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(result, dict) and isinstance(result.get("exit_code"), int):
+        return result["exit_code"]
+    return None
+
+
+def _proposal_was_applied(proposal: FixProposal, fixes_applied: list[str]) -> bool:
+    if not proposal.file_path or not proposal.patch:
+        return False
+    if proposal.file_path == "requirements.txt":
+        expected = f"requirements.txt: appended {proposal.patch.strip()}"
+        return expected in fixes_applied
+    if proposal.file_path == ".env.example":
+        variable = proposal.patch.partition("=")[0].strip()
+        return any(
+            fix in {
+                f".env.example: added {variable}",
+                f".env.example: created with {variable}",
+            }
+            for fix in fixes_applied
+        )
+    return False

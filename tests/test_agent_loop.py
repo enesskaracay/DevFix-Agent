@@ -105,6 +105,43 @@ def test_provider_unavailability_is_not_reported_as_an_ai_agent(tmp_path):
     assert any("HTTP 429" in item for item in report.limitations)
 
 
+def test_failed_approved_live_check_is_unresolved(tmp_path, monkeypatch):
+    from devfix_agent.tools import ToolError, ToolManager
+
+    def fail_to_start(_tools, _command):
+        raise ToolError("Python executable is unavailable")
+
+    monkeypatch.setattr(ToolManager, "run", fail_to_start)
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("run_check", {"command": "python -m pytest"}),)),
+        AgentTurn(text="The approved check could not be run."),
+    ])
+    report, _ = Agent(str(tmp_path), provider).run(
+        error_text="Test command failure",
+        commands=["python -m pytest"],
+    )
+
+    assert report.agent_status == "incomplete_no_tools"
+    assert any(
+        item == "Approved check could not be run: python -m pytest"
+        for item in report.unresolved
+    )
+
+
+def test_live_agent_skipping_approved_check_is_unresolved(tmp_path):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(text="No test result was collected."),
+    ])
+    report, _ = Agent(str(tmp_path), provider).run(
+        error_text="some error",
+        commands=["python -m pytest"],
+    )
+
+    assert not any(use.name == "run_check" for use in report.tool_uses)
+    assert "Approved check was not run: python -m pytest" in report.unresolved
+
+
 def test_malformed_model_turn_is_reported_clearly(tmp_path):
     provider = ScriptedLiveProvider([object()])
     report, _ = Agent(str(tmp_path), provider).run(error_text="some error")
