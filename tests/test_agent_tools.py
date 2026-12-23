@@ -24,6 +24,22 @@ def test_toolbox_lists_reads_searches_and_inspects_compose(tmp_path):
     assert compose_ok and "compose.yaml" in compose
 
 
+def test_compose_inspection_exposes_manifest_and_related_docker_logs(tmp_path):
+    manifest = 'services:\n  api:\n    image: example/api\n    environment:\n      DATABASE_URL: "${DATABASE_URL:?required}"\n'
+    log = "api-1 | psycopg2.OperationalError: connection refused\n"
+    (tmp_path / "compose.yaml").write_text(manifest, encoding="utf-8")
+    (tmp_path / "docker-compose.log").write_text(log, encoding="utf-8")
+    result, succeeded = AgentToolbox(ToolManager(tmp_path)).execute(
+        ToolCall("inspect_compose", {})
+    )
+
+    assert succeeded
+    assert "--- compose.yaml ---" in result
+    assert manifest in result
+    assert "--- docker-compose.log ---" in result
+    assert log.strip() in result
+
+
 def test_toolbox_rejects_absolute_windows_paths_and_parent_escape(tmp_path):
     toolbox = AgentToolbox(ToolManager(tmp_path))
     for path in ("../secret.txt", "C:\\private\\secret.txt", "\\\\server\\share\\secret.txt"):

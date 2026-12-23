@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from .models import AgentTurn, ConversationMessage, ToolCall
@@ -14,6 +19,11 @@ from .tools import redact
 
 class ProviderError(RuntimeError):
     pass
+
+
+_MAX_REQUEST_ATTEMPTS = 3
+_RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+_INITIAL_RETRY_DELAY = 0.5
 
 
 class LLMProvider(ABC):
@@ -283,27 +293,101 @@ def _post_json(
         headers=request_headers,
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=max(0.1, timeout)) as response:
-            result = json.loads(response.read().decode())
-        if not isinstance(result, dict):
-            raise ProviderError(f"{provider_name} returned a non-object response.")
-        return result
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    deadline = time.monotonic() + max(0.1, timeout)
+    for attempt in range(1, _MAX_REQUEST_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProviderError(f"{provider_name} request timed out before a response was received.")
         try:
-            response_body = json.loads(exc.read().decode())
-            detail = response_body.get("error", {}).get("message", "")
-        except (UnicodeError, json.JSONDecodeError, AttributeError):
-            pass
-        detail = redact(str(detail))[:400]
-        suffix = f": {detail}" if detail else ""
-        raise ProviderError(f"{provider_name} request failed with HTTP {exc.code}{suffix}") from exc
-    except (TimeoutError, urllib.error.URLError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise ProviderError(f"{provider_name} is unreachable or timed out: {redact(str(reason))}") from exc
-    except (json.JSONDecodeError, UnicodeError) as exc:
-        raise ProviderError(f"{provider_name} returned invalid JSON.") from exc
+            with urllib.request.urlopen(request, timeout=remaining) as response:
+                result = json.loads(response.read().decode())
+            if not isinstance(result, dict):
+                raise ProviderError(f"{provider_name} returned a non-object response.")
+            return result
+        except urllib.error.HTTPError as exc:
+            retry_after = _retry_after_seconds(exc.headers)
+            if (
+                exc.code in _RETRYABLE_HTTP_STATUSES
+                and attempt < _MAX_REQUEST_ATTEMPTS
+                and _wait_before_retry(attempt, deadline, retry_after)
+            ):
+                continue
+            raise _http_provider_error(provider_name, exc) from exc
+        except (TimeoutError, socket.timeout, ConnectionError, OSError, urllib.error.URLError) as exc:
+            if (
+                _is_transient_connection_error(exc)
+                and attempt < _MAX_REQUEST_ATTEMPTS
+                and _wait_before_retry(attempt, deadline)
+            ):
+                continue
+            reason = getattr(exc, "reason", exc)
+            raise ProviderError(
+                f"{provider_name} is unreachable or timed out: {redact(str(reason))}"
+            ) from exc
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise ProviderError(f"{provider_name} returned invalid JSON.") from exc
+    raise ProviderError(f"{provider_name} request failed after {_MAX_REQUEST_ATTEMPTS} attempts.")
+
+
+def _http_provider_error(provider_name: str, exc: urllib.error.HTTPError) -> ProviderError:
+    detail = ""
+    try:
+        response_body = json.loads(exc.read().decode())
+        detail = response_body.get("error", {}).get("message", "")
+    except (UnicodeError, json.JSONDecodeError, AttributeError):
+        pass
+    detail = redact(str(detail))[:400]
+    suffix = f": {detail}" if detail else ""
+    return ProviderError(f"{provider_name} request failed with HTTP {exc.code}{suffix}")
+
+
+def _retry_after_seconds(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    value = headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _wait_before_retry(
+    attempt: int,
+    deadline: float,
+    retry_after: float | None = None,
+) -> bool:
+    delay = retry_after if retry_after is not None else _INITIAL_RETRY_DELAY * (2 ** (attempt - 1))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or delay >= remaining:
+        return False
+    time.sleep(delay)
+    return True
+
+
+def _is_transient_connection_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError)):
+        return True
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (TimeoutError, socket.timeout, ConnectionError)):
+        return True
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == getattr(socket, "EAI_AGAIN", None)
+    return isinstance(reason, OSError) and reason.errno in {
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ETIMEDOUT,
+    }
 
 
 def _to_gemini_contents(

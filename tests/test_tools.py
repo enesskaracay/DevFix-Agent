@@ -92,10 +92,11 @@ def test_missing_allowed_executable_is_reported_clearly(tmp_path):
 def test_redact_secrets():
     access_key = "AKIA" + "A" * 16
     provider_key = "sk-" + "a" * 30
+    google_key = "AIza" + "G" * 35
     text = (
         "API_KEY=abc123 password: 'hunter 2' --token xyz "
         "Authorization: Bearer secret123 {\"access_key\": \"aws-secret\"} "
-        f"{access_key} {provider_key}"
+        f"{access_key} {provider_key} {google_key}"
     )
     redacted = redact(text)
     assert "abc123" not in redacted
@@ -104,4 +105,5 @@ def test_redact_secrets():
     assert "aws-secret" not in redacted
     assert access_key not in redacted
     assert provider_key not in redacted
+    assert google_key not in redacted
     assert "<redacted>" in redacted

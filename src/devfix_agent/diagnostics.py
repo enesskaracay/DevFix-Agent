@@ -314,28 +314,95 @@ class DiagnosticEngine:
             ))
 
         env_matches = list(dict.fromkeys(re.findall(
-            r"(?:KeyError:\s*['\"]([^'\"]+)['\"]|Missing required environment variable[:\s]+([A-Za-z_][A-Za-z0-9_]*)|Environment variable ([A-Za-z_][A-Za-z0-9_]*) is (?:missing|not set))",
+            r"(?:KeyError:\s*['\"]([^'\"]+)['\"]|Missing required environment variable[:\s]+([A-Za-z_][A-Za-z0-9_]*)|Environment variable ([A-Za-z_][A-Za-z0-9_]*) is (?:missing|not set)|required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value|([A-Za-z_][A-Za-z0-9_]*) variable is not set)",
             combined,
             flags=re.IGNORECASE,
         )))
         for match in env_matches:
             name = next((item for item in match if item), None)
             if name:
+                env_access = self._source_statement(
+                    source_evidence,
+                    re.compile(
+                        rf"(?:os\.)?environ\s*\[\s*['\"]{re.escape(name)}['\"]\s*\]"
+                        rf"|(?:os\.)?environ\.get\s*\(\s*['\"]{re.escape(name)}['\"]"
+                        rf"|os\.getenv\s*\(\s*['\"]{re.escape(name)}['\"]"
+                    ),
+                )
+                compose_variable_error = re.compile(
+                    rf"(?:required variable\s+{re.escape(name)}\s+is missing a value"
+                    rf"|{re.escape(name)}\s+variable is not set)",
+                    flags=re.IGNORECASE,
+                )
+                compose_output_matches = []
+                for command, exit_code, stdout, stderr in command_outputs:
+                    if (
+                        exit_code != 0
+                        and re.match(
+                            r"^\s*(?:docker\s+compose|docker-compose|compose)\s+(?:config|ps|logs)\b",
+                            command,
+                            flags=re.IGNORECASE,
+                        )
+                    ):
+                        match = compose_variable_error.search(stdout + "\n" + stderr)
+                        if match:
+                            compose_output_matches.append(match.group(0))
+                command_confirms_missing = any(
+                    exit_code != 0
+                    and re.search(
+                        rf"(?:KeyError:\s*)?['\"]{re.escape(name)}['\"]",
+                        stdout + "\n" + stderr,
+                    )
+                    for _command, exit_code, stdout, stderr in command_outputs
+                )
+                verified_missing = bool(env_access and command_confirms_missing)
+                verified_compose_missing = bool(compose_output_matches)
+                verified_missing = verified_missing or verified_compose_missing
+                if verified_missing:
+                    title = f"Missing environment variable: {name}"
+                    if verified_compose_missing:
+                        explanation = "Docker Compose reported that this required variable has no value."
+                        root_cause = f"{name} is unset for the Compose configuration."
+                        evidence = (Evidence("Compose command output", compose_output_matches[0]),)
+                    else:
+                        explanation = (
+                            "A failed approved command and traceback source show the program reading "
+                            "this name from the process environment."
+                        )
+                        root_cause = f"{name} is read from the process environment but is absent at runtime."
+                        evidence = (
+                            Evidence("command output", f"KeyError for environment variable {name}"),
+                            Evidence(env_access[0], env_access[1]),
+                        )
+                    confidence = "confirmed"
+                else:
+                    title = f"Unverified environment-variable error: {name}"
+                    explanation = (
+                        "The error mentions this name, but the available evidence does not establish "
+                        "that it is a missing process environment variable."
+                    )
+                    root_cause = (
+                        f"The cause of the {name} key error is unverified; inspect the traceback "
+                        "and environment access before changing configuration."
+                    )
+                    confidence = "hypothesis"
+                    evidence = (Evidence("command/log output", f"Error mentions {name}"),)
                 findings.append(Finding(
                     category="configuration",
-                    title=f"Missing environment variable: {name}",
-                    explanation="The program requires an environment variable that is absent.",
-                    evidence=(Evidence("command/log output", f"Missing environment variable: {name}",),),
-                    confidence="confirmed",
-                    root_cause=f"{name} is not set in the runtime environment.",
+                    title=title,
+                    explanation=explanation,
+                    evidence=evidence,
+                    confidence=confidence,
+                    root_cause=root_cause,
                 ))
-                proposals.append(FixProposal(
-                    title=f"Document {name} in .env.example",
-                    description="Add a secret-free placeholder for the required environment variable.",
-                    file_path=".env.example",
-                    patch=f"{name}=<required>\n",
-                    safe_to_apply=True,
-                ))
+                if verified_missing:
+                    proposals.append(FixProposal(
+                        title=f"Document {name} in .env.example",
+                        description="Add a secret-free placeholder for the required environment variable.",
+                        file_path=".env.example",
+                        patch=f"{name}=<required>\n",
+                        safe_to_apply=True,
+                    ))
 
         docker_context = any(
             Path(name).name in {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
@@ -348,13 +415,25 @@ class DiagnosticEngine:
         for pattern in docker_patterns:
             if docker_context and re.search(pattern, combined):
                 evidence_text = re.findall(pattern, combined)[0]
+                daemon_failure = bool(re.search(
+                    r"(?i)(cannot connect to the docker daemon|is the docker daemon running)",
+                    str(evidence_text),
+                ))
                 findings.append(Finding(
                     category="docker",
                     title="Docker service connectivity failure",
-                    explanation="A container or Compose service could not be reached or was not healthy.",
+                    explanation=(
+                        "The Docker daemon connection failed."
+                        if daemon_failure
+                        else "A connection failure appears in a Docker/Compose context; the specific failing layer is not established."
+                    ),
                     evidence=(Evidence("command/log output", str(evidence_text)),),
-                    confidence="confirmed",
-                    root_cause="Docker networking, service startup, hostname, or health-check configuration needs investigation.",
+                    confidence="confirmed" if daemon_failure else "hypothesis",
+                    root_cause=(
+                        "The Docker daemon was unreachable for this command."
+                        if daemon_failure
+                        else "The log shows a connection failure, but does not establish whether the cause is the service, hostname, network, or startup state."
+                    ),
                 ))
                 break
 

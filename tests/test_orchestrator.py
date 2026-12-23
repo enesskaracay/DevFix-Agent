@@ -153,14 +153,32 @@ def test_project_only_run_reports_missing_error_evidence(tmp_path):
     assert any("No error text" in item for item in report.unresolved)
 
 
-def test_env_template_fix_preserves_existing_user_content(tmp_path):
+def test_env_template_fix_preserves_existing_user_content(tmp_path, monkeypatch):
     existing = "# user-maintained template\nEXISTING=value\n"
     (tmp_path / ".env.example").write_text(existing, encoding="utf-8")
+    app_file = tmp_path / "app.py"
+    app_file.write_text(
+        'import os\ndatabase_url = os.environ["DATABASE_URL"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, _command: (
+            1,
+            "",
+            f'Traceback: File "{app_file}", line 2, in <module>\n'
+            "KeyError: 'DATABASE_URL'",
+        ),
+    )
     report, _ = Agent(
         str(tmp_path),
         DeterministicProvider(),
         fix_mode=True,
-    ).run(error_text="KeyError: 'DATABASE_URL'")
+    ).run(
+        error_text="KeyError: 'DATABASE_URL'",
+        commands=["python -m unittest"],
+    )
     updated = (tmp_path / ".env.example").read_text(encoding="utf-8")
     assert updated.startswith(existing)
     assert "DATABASE_URL=<required>" in updated

@@ -164,6 +164,8 @@ Each proposal displays a change preview. A passing command only resolves a findi
 
 A `ModuleNotFoundError` string alone is not proof that a dependency is absent. DevFix requires a failing approved command and a matching import statement in traceback source before confirming this diagnosis or automatically editing `requirements.txt`. If project source explicitly raises `ModuleNotFoundError`, or the required evidence is unavailable, the report labels the cause as a hypothesis and does not apply a dependency fix. A manifest edit does not install the package: install dependencies into the selected interpreter yourself, then rerun the failing check. Until that rerun passes, DevFix leaves the failure unresolved.
 
+Likewise, a `KeyError` naming something like `DATABASE_URL` alone does not prove an environment variable is missing. DevFix only confirms a Python environment-variable issue when a failed approved check and traceback source show access through `os.environ`, `os.getenv`, or an equivalent supported pattern. Compose's explicit “required variable is missing” command output is treated as direct evidence. A generic connection-refused message in a Compose project is reported as a hypothesis because it does not identify whether the service, hostname, network, or startup state is responsible.
+
 The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, labels the model narrative separately from structured findings, and gives an overall outcome. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
 
 **Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
@@ -191,6 +193,8 @@ devfix .\my-project --error "ModuleNotFoundError: No module named 'yaml'"
 ```
 
 The default model is `gemini-3.5-flash-lite`, a current model identifier in Google's Gen AI SDK model list and the model identifier used in the reported Windows API test. Gemini thought signatures returned with tool calls are carried unchanged into the next model request. Override the model with `--model` to select one available to your project. Google account, project, region, API version, and rollout policies affect availability; neither access nor free quota is guaranteed. Missing credentials, quota errors, and provider failures are reported as failures, not as successful AI investigations. See Google's [Gen AI SDK model identifiers](https://github.com/googleapis/python-genai/blob/main/google/genai/_gaos/types/interactions/model.py).
+
+Provider HTTP requests make at most three attempts. HTTP 408, 429, 500, 502, 503, 504, timeouts, and recognized transient connection failures use short exponential backoff; a valid `Retry-After` header (seconds or HTTP date) takes precedence when it fits inside the request's remaining timeout. Permanent HTTP errors such as 400, 403, and 404 are not retried. Retries happen around the model HTTP request only; tools and approved commands are executed only after a successful model response and are not replayed by the retry handler. If retrying exhausts the request time/attempt limit, the provider remains unavailable and the agent reports no successful live investigation.
 
 ### Ollama (local model)
 
@@ -250,13 +254,16 @@ The example projects under `examples/` are exercised by the integration tests. I
 - read-only behavior;
 - scoped requirement and `.env.example` fixes;
 - isolated real missing-dependency example with limited manifest fix and expected failed re-verification until installation;
+- a real subprocess-based missing-environment failure and traceback/source evidence check;
+- real failing test subprocess output followed through a scripted (mock) provider tool loop;
+- Compose manifest/log inspection and error-message classification without creating Docker resources;
 - selected-interpreter routing and explicit source raises not being treated as confirmed missing packages;
 - unresolved-failure reporting;
 - no automatic test discovery or execution when the user supplies no `--command`;
 - deterministic-provider end-to-end CLI behavior, including an installed CLI subprocess;
 - model tool selection, tool-result follow-up, malformed/unavailable model responses, and investigation limits;
 - tool boundary rejection and non-applying model fix proposals;
-- Gemini API request/response handling and quota errors, with no real credentials.
+- Gemini API request/schema/signature handling, retry/backoff behavior, and permanent/transient HTTP errors, with no real credentials.
 
 GitHub Actions is configured to run the suite on Linux and Windows with Python 3.10, 3.11, and 3.12 for every push and pull request. CI results for a commit are visible on its GitHub Actions checks; older successful checks do not validate later, unpushed changes.
 
@@ -307,6 +314,7 @@ With a live provider, the model may inspect the Compose files and select the app
 - Fixes are intentionally limited to low-risk dependency declarations and environment templates.
 - Live investigation depends on the chosen model's tool-calling support, connectivity, quota, and quality. Deterministic mode uses signatures and parses Python project TOML; it does not infer every project-specific cause.
 - Docker daemon availability and containers are not emulated by tests.
+- Docker daemon information was available during Stage 2, but this environment had no Docker Compose plugin or standalone `docker-compose`; no live Compose command or container scenario could be run.
 - Compose connectivity is diagnosed from provided logs or output; the agent does not start or mutate containers.
 - DevFix never discovers or runs project tests automatically. A relevant command must be explicitly supplied with `--command`; without one, verification is not run.
 - An unresolved, unrecognized, or unverified failure is not reported as resolved.

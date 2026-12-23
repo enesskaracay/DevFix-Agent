@@ -1,5 +1,8 @@
 import json
 import urllib.error
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from io import BytesIO
 
 import pytest
 
@@ -28,6 +31,16 @@ class FakeResponse:
 
     def read(self):
         return self.payload
+
+
+def http_error(status, body='{"error":{"message":"temporary failure"}}', headers=None):
+    return urllib.error.HTTPError(
+        "https://example.test",
+        status,
+        "request failed",
+        headers or {},
+        BytesIO(body.encode()),
+    )
 
 
 def test_ollama_provider_uses_local_chat_api(monkeypatch):
@@ -181,7 +194,7 @@ def test_gemini_uses_function_calling_api_and_environment_key(monkeypatch):
     assert captured["url"] == "https://example.test/v1beta/models/gemini-test:generateContent"
     assert "not-a-real-key" not in captured["url"]
     assert captured["payload"]["tools"][0]["functionDeclarations"][0]["name"] == "read_file"
-    assert captured["timeout"] == 12
+    assert 11.9 < captured["timeout"] <= 12
 
 
 def test_gemini_request_translates_actual_agent_tool_schemas(tmp_path, monkeypatch):
@@ -369,3 +382,178 @@ def test_gemini_quota_error_is_reported_without_key_leak(monkeypatch):
     with pytest.raises(ProviderError, match="HTTP 429.*quota exceeded") as caught:
         provider.chat([], [], timeout=1)
     assert "secret-value" not in str(caught.value)
+
+
+def test_provider_retries_503_with_bounded_exponential_backoff(monkeypatch):
+    responses = iter([
+        http_error(503),
+        http_error(503),
+        FakeResponse({"candidates": [{"content": {"parts": [{"text": "ready"}]}}]}),
+    ])
+    calls = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(timeout)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", delays.append)
+    turn = GeminiProvider(api_key="test-key").chat([], [], timeout=10)
+
+    assert turn.text == "ready"
+    assert len(calls) == 3
+    assert delays == [0.5, 1.0]
+
+
+def test_provider_honors_retry_after_within_total_timeout(monkeypatch):
+    clock = [0.0]
+    delays = []
+    calls = []
+    responses = iter([
+        http_error(429, headers={"Retry-After": "2"}),
+        FakeResponse({"candidates": [{"content": {"parts": [{"text": "ready"}]}}]}),
+    ])
+
+    def fake_urlopen(request, timeout):
+        calls.append(timeout)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def fake_sleep(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", fake_sleep)
+    turn = GeminiProvider(api_key="test-key").chat([], [], timeout=5)
+
+    assert turn.text == "ready"
+    assert delays == [2]
+    assert calls == [5, 3]
+
+
+@pytest.mark.parametrize("status", [400, 403, 404])
+def test_provider_does_not_retry_permanent_http_errors(monkeypatch, status):
+    calls = []
+
+    def fake_urlopen(*_args, **_kwargs):
+        calls.append(1)
+        raise http_error(status)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", lambda _delay: pytest.fail("unexpected retry"))
+    with pytest.raises(ProviderError, match=f"HTTP {status}"):
+        GeminiProvider(api_key="test-key").chat([], [], timeout=10)
+    assert len(calls) == 1
+
+
+def test_provider_retries_transient_connection_reset(monkeypatch):
+    calls = []
+
+    def fake_urlopen(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.URLError(ConnectionResetError("connection reset"))
+        return FakeResponse({"candidates": [{"content": {"parts": [{"text": "ready"}]}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", lambda _delay: None)
+    turn = GeminiProvider(api_key="test-key").chat([], [], timeout=10)
+    assert turn.text == "ready"
+    assert len(calls) == 2
+
+
+def test_retry_after_beyond_total_timeout_does_not_retry(monkeypatch):
+    clock = [0.0]
+    calls = []
+
+    def fake_urlopen(*_args, **_kwargs):
+        calls.append(1)
+        raise http_error(429, headers={"Retry-After": "5"})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "devfix_agent.providers.time.sleep",
+        lambda delay: clock.__setitem__(0, clock[0] + delay),
+    )
+    with pytest.raises(ProviderError, match="HTTP 429"):
+        GeminiProvider(api_key="test-key").chat([], [], timeout=2)
+    assert len(calls) == 1
+
+
+def test_provider_parses_http_date_retry_after():
+    retry_at = datetime.now(timezone.utc) + timedelta(seconds=3)
+    header = format_datetime(retry_at, usegmt=True)
+    from devfix_agent.providers import _retry_after_seconds
+
+    assert 2 <= _retry_after_seconds({"Retry-After": header}) <= 4
+
+
+def test_provider_retries_do_not_repeat_tool_execution(monkeypatch, tmp_path):
+    responses = iter([
+        http_error(503),
+        FakeResponse({
+            "candidates": [{
+                "content": {"parts": [{
+                    "functionCall": {
+                        "name": "run_check",
+                        "args": {"command": "python -m pytest"},
+                    },
+                }]},
+            }]
+        }),
+        FakeResponse({"candidates": [{"content": {"parts": [{"text": "The check passed."}]}}]}),
+    ])
+    requests = []
+    tool_runs = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", lambda _delay: None)
+    monkeypatch.setattr(
+        ToolManager,
+        "run",
+        lambda _tools, command: (tool_runs.append(command) or 0, "passed", ""),
+    )
+    report, _ = Agent(
+        str(tmp_path),
+        GeminiProvider(api_key="test-key"),
+    ).run(
+        error_text="Check the test result.",
+        commands=["python -m pytest"],
+    )
+
+    assert report.agent_status == "completed"
+    assert len(requests) == 3
+    assert tool_runs == ["python -m pytest"]
+
+
+def test_retry_error_redacts_provider_key(monkeypatch):
+    calls = []
+    secret = "private-provider-secret"
+    body = json.dumps({"error": {"message": f"API_KEY={secret}; overloaded"}})
+
+    def fake_urlopen(*_args, **_kwargs):
+        calls.append(1)
+        raise http_error(503, body)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", lambda _delay: None)
+    with pytest.raises(ProviderError) as caught:
+        GeminiProvider(api_key=secret).chat([], [], timeout=10)
+    assert len(calls) == 3
+    assert secret not in str(caught.value)

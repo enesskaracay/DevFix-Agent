@@ -30,6 +30,7 @@ def redact(text: str) -> str:
     text = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "<redacted>", text)
     text = re.sub(r"\bgh[pousr]_[A-Za-z0-9_]{30,}\b", "<redacted>", text)
     text = re.sub(r"\bsk-[A-Za-z0-9_-]{20,}\b", "<redacted>", text)
+    text = re.sub(r"\bAIza[0-9A-Za-z_-]{35}\b", "<redacted>", text)
     return text
 
 

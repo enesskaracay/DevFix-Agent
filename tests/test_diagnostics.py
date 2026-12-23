@@ -31,8 +31,79 @@ def test_missing_environment(tmp_path):
         "KeyError: 'DATABASE_URL'",
         [],
     )
-    assert any("DATABASE_URL" in f.title for f in findings)
-    assert any(p.file_path == ".env.example" for p in proposals)
+    finding = next(f for f in findings if "DATABASE_URL" in f.title)
+    assert finding.confidence == "hypothesis"
+    assert finding.title == "Unverified environment-variable error: DATABASE_URL"
+    assert not proposals
+
+
+def test_environment_variable_requires_failed_command_and_matching_source(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "KeyError: 'DATABASE_URL'",
+        [(
+            "python -m unittest",
+            1,
+            "",
+            "Traceback (most recent call last):\n"
+            '  File "app.py", line 3, in <module>\n'
+            "KeyError: 'DATABASE_URL'",
+        )],
+        source_evidence={"app.py": '1: import os\n3: database_url = os.environ["DATABASE_URL"]'},
+    )
+    finding = next(f for f in findings if "DATABASE_URL" in f.title)
+    assert finding.confidence == "confirmed"
+    assert finding.title == "Missing environment variable: DATABASE_URL"
+    assert any(proposal.file_path == ".env.example" for proposal in proposals)
+
+
+def test_compose_required_variable_error_is_confirmed_from_command_output(tmp_path):
+    (tmp_path / "compose.yaml").write_text(
+        'services:\n  api:\n    image: example/api\n    environment:\n      DATABASE_URL: "${DATABASE_URL:?required}"\n',
+        encoding="utf-8",
+    )
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "",
+        [(
+            "docker compose config --quiet",
+            1,
+            "",
+            "required variable DATABASE_URL is missing a value",
+        )],
+    )
+    finding = next(item for item in findings if "DATABASE_URL" in item.title)
+    assert finding.confidence == "confirmed"
+    assert "Compose configuration" in finding.root_cause
+    assert any(proposal.file_path == ".env.example" for proposal in proposals)
+
+
+def test_non_compose_output_cannot_confirm_compose_environment_error(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "",
+        [(
+            "python -m unittest",
+            1,
+            "",
+            "required variable DATABASE_URL is missing a value",
+        )],
+    )
+    finding = next(item for item in findings if "DATABASE_URL" in item.title)
+    assert finding.confidence == "hypothesis"
+    assert not proposals
+
+
+def test_unrelated_key_error_does_not_propose_environment_fix(tmp_path):
+    findings, proposals = DiagnosticEngine().diagnose(
+        ToolManager(tmp_path),
+        "KeyError: 'DATABASE_URL'",
+        [("python -m unittest", 1, "", "KeyError: 'DATABASE_URL'")],
+        source_evidence={"app.py": "3: database = records['DATABASE_URL']"},
+    )
+    finding = next(f for f in findings if "DATABASE_URL" in f.title)
+    assert finding.confidence == "hypothesis"
+    assert not proposals
 
 
 def test_docker_failure(tmp_path):
@@ -42,7 +113,9 @@ def test_docker_failure(tmp_path):
         "psycopg2.OperationalError: connection refused",
         [],
     )
-    assert any(f.category == "docker" for f in findings)
+    finding = next(f for f in findings if f.category == "docker")
+    assert finding.confidence == "hypothesis"
+    assert "specific failing layer is not established" in finding.explanation
 
 
 def test_connection_refused_without_compose_is_not_labeled_docker(tmp_path):
@@ -67,6 +140,8 @@ def test_docker_daemon_and_compose_yaml_failures_are_classified(tmp_path):
         [],
     )
     assert any(f.category == "docker" for f in daemon_findings)
+    daemon_finding = next(f for f in daemon_findings if f.category == "docker")
+    assert daemon_finding.confidence == "confirmed"
     assert any(f.category == "configuration" for f in yaml_findings)
 
 
