@@ -1,3 +1,5 @@
+import pytest
+
 from devfix_agent.agent_tools import AgentToolbox
 from devfix_agent.models import ToolCall
 from devfix_agent.tools import ToolManager
@@ -24,20 +26,22 @@ def test_toolbox_lists_reads_searches_and_inspects_compose(tmp_path):
     assert compose_ok and "compose.yaml" in compose
 
 
-def test_compose_inspection_exposes_manifest_and_related_docker_logs(tmp_path):
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_compose_inspection_exposes_manifest_and_related_docker_logs(tmp_path, line_ending):
     manifest = 'services:\n  api:\n    image: example/api\n    environment:\n      DATABASE_URL: "${DATABASE_URL:?required}"\n'
     log = "api-1 | psycopg2.OperationalError: connection refused\n"
-    (tmp_path / "compose.yaml").write_text(manifest, encoding="utf-8")
-    (tmp_path / "docker-compose.log").write_text(log, encoding="utf-8")
+    (tmp_path / "compose.yaml").write_bytes(manifest.replace("\n", line_ending).encode())
+    (tmp_path / "docker-compose.log").write_bytes(log.replace("\n", line_ending).encode())
     result, succeeded = AgentToolbox(ToolManager(tmp_path)).execute(
         ToolCall("inspect_compose", {})
     )
 
+    normalized_result = result.replace("\r\n", "\n").replace("\r", "\n")
     assert succeeded
-    assert "--- compose.yaml ---" in result
-    assert manifest in result
-    assert "--- docker-compose.log ---" in result
-    assert log.strip() in result
+    assert "--- compose.yaml ---" in normalized_result
+    assert manifest in normalized_result
+    assert "--- docker-compose.log ---" in normalized_result
+    assert log.strip() in normalized_result
 
 
 def test_toolbox_rejects_absolute_windows_paths_and_parent_escape(tmp_path):
