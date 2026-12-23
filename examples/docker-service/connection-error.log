@@ -1,0 +1,1 @@
+api-1 | psycopg2.OperationalError: could not translate host name "db" to address: connection refused
