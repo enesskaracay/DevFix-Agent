@@ -55,6 +55,35 @@ _BASE_TOOLS: list[dict[str, Any]] = [
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
+        "name": "report_hypothesis",
+        "description": (
+            "Record an evidence-linked model hypothesis before the final response. "
+            "This is always reported as unverified, never as a confirmed finding. "
+            "Cite only successful evidence tool names already used."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["configuration", "dependency", "docker", "network", "test", "tooling", "other"],
+                },
+                "title": {"type": "string"},
+                "explanation": {"type": "string"},
+                "root_cause": {"type": "string"},
+                "evidence_tools": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["inspect_project", "list_files", "read_file", "search_files", "inspect_compose", "run_check"],
+                    },
+                },
+            },
+            "required": ["category", "title", "explanation", "root_cause", "evidence_tools"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "propose_fix",
         "description": "Prepare a visible fix proposal for review. This tool never edits files.",
         "parameters": {

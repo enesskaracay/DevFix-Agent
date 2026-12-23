@@ -44,7 +44,7 @@ CLI / input -> Orchestrator <-> Tool-calling provider (Gemini / Ollama / OpenAI-
        Analyzer / diagnostics       Scoped project tools
                    |                 (inspect, search, read,
                    v                  Compose, approved checks,
-            Fix / verifier             record proposal)
+            Fix / verifier             record proposal / hypothesis)
                    |
                    v
              Evidence report
@@ -56,6 +56,7 @@ CLI / input -> Orchestrator <-> Tool-calling provider (Gemini / Ollama / OpenAI-
 - **Orchestrator:** runs the bounded `Analyze -> Investigate -> Diagnose -> Fix -> Verify -> Report` loop. The live model selects tools, receives their results, and may continue investigating; the loop has configurable call and time limits.
 - **Project analyzer:** identifies languages and project metadata.
 - **Diagnostics:** turns command/log evidence into structured findings and proposals.
+- **Evidence report:** keeps deterministic findings distinct from model hypotheses; model hypotheses cite successful tool results and remain unverified until independently checked.
 - **Tool manager:** confines paths and commands to the project root.
 - **Verifier:** reruns bounded commands and only resolves findings whose matching failure signature disappears.
 - **Providers:** translate tool calls/results to Gemini, Ollama, or OpenAI-compatible APIs. The model cannot execute arbitrary generated commands. Its file-change requests are recorded as proposals only.
@@ -166,7 +167,7 @@ A `ModuleNotFoundError` string alone is not proof that a dependency is absent. D
 
 Likewise, a `KeyError` naming something like `DATABASE_URL` alone does not prove an environment variable is missing. DevFix only confirms a Python environment-variable issue when a failed approved check and traceback source show access through `os.environ`, `os.getenv`, or an equivalent supported pattern. Compose's explicit “required variable is missing” command output is treated as direct evidence. A generic connection-refused message in a Compose project is reported as a hypothesis because it does not identify whether the service, hostname, network, or startup state is responsible.
 
-The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, labels the model narrative separately from structured findings, and gives an overall outcome. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
+The terminal report lists each user-approved command and whether the live agent actually ran it, displays verification attempts and their exit codes, separates evidence-based diagnostics from evidence-linked model hypotheses, and gives an overall outcome. A passing command confirms only that command; it does not establish that every project issue is resolved. In particular, `docker compose config --quiet` validates Compose configuration but does not start containers or establish service health. Model hypotheses remain unresolved until independently validated. If a live agent does not select an approved command, the report marks it as not run and leaves the check unresolved. If no command is supplied, no project check is discovered or run. In fix mode without a command, eligible file edits may still be applied, but the report explicitly says verification did not run.
 
 **Command execution boundary:** DevFix itself reads and writes only paths resolved beneath the selected project root, and the command allowlist rejects shell snippets and path escapes in test targets. Explicitly approved pytest/unittest commands execute project code using the current operating-system user's permissions; this CLI is not an OS-level sandbox and should only run tests from a project you trust.
 
@@ -307,6 +308,8 @@ devfix ./my-service \
 ```
 
 With a live provider, the model may inspect the Compose files and select the approved `docker compose ps` output as additional evidence. To avoid external transmission, use `--provider deterministic`; this mode relies on the deterministic checks. The Docker daemon is only needed when you explicitly approve a command that contacts Docker. Configuration parsing alone does not require a running daemon.
+
+Compose findings distinguish configuration acceptance from runtime health. A successful `docker compose config --quiet` means Compose accepted the configuration; it does not start containers or verify a `service_healthy` dependency. If the dependent service has no healthcheck in the manifest, DevFix reports a hypothesis because the image may supply an inherited healthcheck. A log service name that does not match the inspected manifest is also reported as a hypothesis: logs may be stale or use a custom container name. DevFix never starts, stops, or removes containers to resolve these questions.
 
 ## Current Limitations
 

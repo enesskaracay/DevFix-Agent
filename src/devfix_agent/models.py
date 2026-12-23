@@ -49,6 +49,7 @@ class Finding:
     evidence: tuple[Evidence, ...]
     confidence: Literal["confirmed", "hypothesis"]
     root_cause: str
+    origin: Literal["diagnostic", "model"] = "diagnostic"
 
 
 @dataclass(frozen=True)

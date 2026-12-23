@@ -1,3 +1,5 @@
+import pytest
+
 from devfix_agent.diagnostics import DiagnosticEngine, ProjectAnalyzer
 from devfix_agent.tools import ToolManager
 
@@ -116,6 +118,60 @@ def test_docker_failure(tmp_path):
     finding = next(f for f in findings if f.category == "docker")
     assert finding.confidence == "hypothesis"
     assert "specific failing layer is not established" in finding.explanation
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_service_healthy_without_compose_healthcheck_is_only_a_hypothesis(tmp_path, line_ending):
+    compose = (
+        "services:\n"
+        "  database:\n"
+        "    image: example/database:latest\n"
+        "  api:\n"
+        "    depends_on:\n"
+        "      database:\n"
+        "        condition: service_healthy\n"
+    )
+    (tmp_path / "compose.yaml").write_bytes(compose.replace("\n", line_ending).encode())
+    findings, _ = DiagnosticEngine().diagnose(ToolManager(tmp_path), "", [])
+    finding = next(item for item in findings if "healthcheck" in item.title)
+
+    assert finding.confidence == "hypothesis"
+    assert "image may provide an inherited healthcheck" in finding.explanation
+    assert "cannot be established from the Compose file alone" in finding.root_cause
+
+
+def test_declared_compose_healthcheck_avoids_missing_healthcheck_hypothesis(tmp_path):
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  database:\n"
+        "    image: example/database:latest\n"
+        "    healthcheck:\n"
+        "      test: [\"CMD\", \"check-ready\"]\n"
+        "  api:\n"
+        "    depends_on:\n"
+        "      database:\n"
+        "        condition: service_healthy\n",
+        encoding="utf-8",
+    )
+    findings, _ = DiagnosticEngine().diagnose(ToolManager(tmp_path), "", [])
+    assert not any("healthcheck" in item.title for item in findings)
+
+
+def test_docker_log_service_not_in_compose_is_reported_as_hypothesis(tmp_path):
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n  api:\n    image: example/api\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docker-compose.log").write_text(
+        "database-1 | connection refused\n",
+        encoding="utf-8",
+    )
+    findings, _ = DiagnosticEngine().diagnose(ToolManager(tmp_path), "", [])
+    finding = next(item for item in findings if "not declared in Compose" in item.title)
+
+    assert finding.confidence == "hypothesis"
+    assert "stale" in finding.explanation
+    assert any(item.source == "docker-compose.log" for item in finding.evidence)
 
 
 def test_connection_refused_without_compose_is_not_labeled_docker(tmp_path):

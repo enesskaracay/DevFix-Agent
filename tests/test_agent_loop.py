@@ -1,6 +1,8 @@
+from devfix_agent.cli import format_report
 from devfix_agent.models import AgentTurn, ConversationMessage, ToolCall
 from devfix_agent.orchestrator import Agent
 from devfix_agent.providers import LLMProvider, ProviderError
+from devfix_agent.tools import ToolManager
 
 
 class ScriptedLiveProvider(LLMProvider):
@@ -57,6 +59,145 @@ def test_live_agent_calls_tools_and_evaluates_results_before_next_tool(tmp_path,
     assert "pytest" in final_history[-1].content
     assert "PyYAML" in report.agent_summary
     assert any(proposal.file_path == "requirements.txt" for proposal in report.proposals)
+
+
+def test_model_hypothesis_with_successful_compose_config_remains_unresolved(tmp_path, monkeypatch):
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  database:\n"
+        "    image: example/database:latest\n"
+        "  api:\n"
+        "    depends_on:\n"
+        "      database:\n"
+        "        condition: service_healthy\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ToolManager, "run", lambda _tools, _command: (0, "", ""))
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_compose", {}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "run_check",
+            {"command": "docker compose config --quiet"},
+        ),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "report_hypothesis",
+            {
+                "category": "docker",
+                "title": "Database healthcheck may be unavailable",
+                "explanation": (
+                    "The Compose service does not declare a healthcheck, but the image may "
+                    "provide one; runtime health is unknown."
+                ),
+                "root_cause": "The service health state cannot be established from config validation.",
+                "evidence_tools": ["inspect_compose", "run_check"],
+            },
+        ),)),
+        AgentTurn(text="A service healthcheck may be missing; verify the image or runtime."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider).run(
+        commands=["docker compose config --quiet"],
+    )
+    model_finding = next(item for item in report.findings if item.origin == "model")
+    output = format_report(report, "")
+
+    assert model_finding.confidence == "hypothesis"
+    assert [item.source for item in model_finding.evidence] == [
+        "Successful tool result: inspect_compose",
+        "Successful tool result: run_check",
+    ]
+    assert any("Database healthcheck may be unavailable" in item for item in report.unresolved)
+    assert any("does not start containers or verify service health" in item for item in report.limitations)
+    assert "Model hypotheses (not independently verified)" in output
+    assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
+    assert "COMPOSE CONFIG ACCEPTED; SERVICE HEALTH NOT VERIFIED" not in output
+
+
+def test_unstructured_model_health_hypothesis_is_not_lost(tmp_path):
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n  api:\n    image: example/api\n",
+        encoding="utf-8",
+    )
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_compose", {}),)),
+        AgentTurn(text="The service may be unhealthy because a healthcheck is missing."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider).run(error_text="Investigate service health")
+    model_finding = next(item for item in report.findings if item.origin == "model")
+
+    assert model_finding.confidence == "hypothesis"
+    assert "not recorded using the evidence-linked reporting tool" in model_finding.root_cause
+    assert "other: Unstructured model hypothesis requires review" in report.unresolved
+
+
+def test_unstructured_model_summary_saying_no_issue_is_not_misclassified(tmp_path):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(text="No issue was found; the healthcheck is configured."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider).run(error_text="Check service")
+
+    assert not any(item.origin == "model" for item in report.findings)
+
+
+def test_model_hypothesis_cannot_cite_unobserved_tool_evidence(tmp_path):
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall(
+            "report_hypothesis",
+            {
+                "category": "docker",
+                "title": "Unverified claim",
+                "explanation": "The Compose service may be unhealthy.",
+                "root_cause": "Unknown.",
+                "evidence_tools": ["inspect_compose"],
+            },
+        ),)),
+        AgentTurn(text="No evidence was gathered."),
+    ])
+
+    report, _ = Agent(str(tmp_path), provider).run(error_text="Check health")
+
+    assert not any(item.origin == "model" for item in report.findings)
+    assert not report.tool_uses[0].succeeded
+    assert "successful evidence" in report.tool_uses[0].result
+
+
+def test_verified_diagnostic_does_not_resolve_same_titled_model_hypothesis(tmp_path, monkeypatch):
+    outputs = iter([
+        (1, "", "FAILED tests/test_example.py::test_value"),
+        (0, "1 passed", ""),
+    ])
+    monkeypatch.setattr(ToolManager, "run", lambda _tools, _command: next(outputs))
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("inspect_project", {}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "run_check",
+            {"command": "python -m pytest"},
+        ),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "report_hypothesis",
+            {
+                "category": "test",
+                "title": "Automated test failure",
+                "explanation": "The failure may have another cause.",
+                "root_cause": "The model's hypothesis is not independently verified.",
+                "evidence_tools": ["run_check"],
+            },
+        ),)),
+        AgentTurn(text="The observed test failure passed on the verification rerun."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        fix_mode=True,
+        max_attempts=1,
+    ).run(commands=["python -m pytest"])
+
+    assert "Automated test failure" in report.resolved_findings
+    assert "test: Automated test failure" in report.unresolved
 
 
 def test_live_model_fix_proposal_is_visible_but_never_applied(tmp_path):

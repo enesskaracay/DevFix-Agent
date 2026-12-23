@@ -194,4 +194,29 @@ def test_terminal_report_marks_an_explicit_passing_check(tmp_path, capsys):
 
     assert code == 0
     assert "python -m unittest: passed (exit 0)." in output
-    assert "Overall outcome: CHECKS PASSED; NO UNRESOLVED FINDINGS" in output
+    assert "Overall outcome: APPROVED CHECKS PASSED; PROJECT NOT FULLY VERIFIED" in output
+    assert "does not establish that every project issue is resolved" in output
+
+
+def test_successful_compose_config_does_not_claim_service_health(tmp_path, monkeypatch, capsys):
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n  api:\n    image: example/api\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "devfix_agent.tools.ToolManager.run",
+        lambda _tools, _command: (0, "", ""),
+    )
+    code = main([
+        str(tmp_path),
+        "--command",
+        "docker compose config --quiet",
+        "--provider",
+        "deterministic",
+    ])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "docker compose config --quiet: passed (exit 0)." in output
+    assert "Overall outcome: COMPOSE CONFIG ACCEPTED; SERVICE HEALTH NOT VERIFIED" in output
+    assert "does not start containers or verify service health" in output

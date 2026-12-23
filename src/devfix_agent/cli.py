@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -176,13 +177,25 @@ def format_report(report: Report, provider_summary: str) -> str:
 
     lines.extend([
         "",
-        "Findings:",
+        "Evidence-based findings:",
     ])
-    if not report.findings:
+    evidence_findings = [finding for finding in report.findings if finding.origin != "model"]
+    model_hypotheses = [finding for finding in report.findings if finding.origin == "model"]
+    if not evidence_findings:
         lines.append("- No findings.")
-    for finding in report.findings:
+    for finding in evidence_findings:
         lines.append(f"- [{finding.confidence}] {finding.title}")
         lines.append(f"  Cause: {finding.root_cause}")
+        for evidence in finding.evidence:
+            lines.append(f"  Evidence ({evidence.source}): {evidence.detail}")
+
+    lines.extend(["", "Model hypotheses (not independently verified):"])
+    if not model_hypotheses:
+        lines.append("- None recorded.")
+    for finding in model_hypotheses:
+        lines.append(f"- [hypothesis] {finding.title}")
+        lines.append(f"  Explanation: {finding.explanation}")
+        lines.append(f"  Possible cause: {finding.root_cause}")
         for evidence in finding.evidence:
             lines.append(f"  Evidence ({evidence.source}): {evidence.detail}")
 
@@ -235,10 +248,12 @@ def format_report(report: Report, provider_summary: str) -> str:
         outcome = "UNRESOLVED / NOT VERIFIED"
     elif report.resolved_findings:
         outcome = "ISSUE VERIFIED RESOLVED"
+    elif _only_compose_config_checks_passed(report):
+        outcome = "COMPOSE CONFIG ACCEPTED; SERVICE HEALTH NOT VERIFIED"
     elif report.verifications and all(item.resolved for item in report.verifications):
-        outcome = "CHECKS PASSED; NO UNRESOLVED FINDINGS"
+        outcome = "APPROVED CHECKS PASSED; PROJECT NOT FULLY VERIFIED"
     elif _successful_run_checks(report):
-        outcome = "CHECKS PASSED; NO UNRESOLVED FINDINGS"
+        outcome = "APPROVED CHECKS PASSED; PROJECT NOT FULLY VERIFIED"
     elif report.approved_commands and any(
         use.name == "run_check" for use in report.tool_uses
     ):
@@ -277,6 +292,19 @@ def _successful_run_checks(report: Report) -> bool:
             if _run_check_exit_code(use) != 0:
                 return False
     return True
+
+
+def _only_compose_config_checks_passed(report: Report) -> bool:
+    if not report.approved_commands or not all(
+        re.match(
+            r"^\s*(?:docker\s+compose|docker-compose|compose)\s+config\b",
+            command,
+            flags=re.IGNORECASE,
+        )
+        for command in report.approved_commands
+    ):
+        return False
+    return _successful_run_checks(report)
 
 
 def _run_check_exit_code(use: ToolUse) -> int | None:

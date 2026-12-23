@@ -13,6 +13,151 @@ from .models import Evidence, Finding, FixProposal
 from .tools import ToolError, ToolManager
 
 
+def _compose_service_blocks(content: str) -> tuple[dict[str, tuple[int, list[tuple[int, str]]]], int | None]:
+    lines = content.splitlines()
+    section_index = None
+    section_indent = 0
+    for index, line in enumerate(lines):
+        clean = re.sub(r"\s+#.*$", "", line).rstrip()
+        match = re.match(r"^(\s*)services\s*:\s*$", clean)
+        if match:
+            section_index = index
+            section_indent = len(match.group(1))
+            break
+    if section_index is None:
+        return {}, None
+
+    section_end = len(lines)
+    for index in range(section_index + 1, len(lines)):
+        clean = re.sub(r"\s+#.*$", "", lines[index]).rstrip()
+        if clean.strip() and len(clean) - len(clean.lstrip()) <= section_indent:
+            section_end = index
+            break
+
+    headers = []
+    for index in range(section_index + 1, section_end):
+        clean = re.sub(r"\s+#.*$", "", lines[index]).rstrip()
+        match = re.match(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*$", clean)
+        if match and len(match.group(1)) > section_indent:
+            headers.append((index, len(match.group(1)), match.group(2)))
+    if not headers:
+        return {}, None
+    service_indent = min(indent for _index, indent, _name in headers)
+    service_headers = [header for header in headers if header[1] == service_indent]
+    services = {}
+    for position, (index, _indent, name) in enumerate(service_headers):
+        end = service_headers[position + 1][0] if position + 1 < len(service_headers) else section_end
+        block = [
+            (line_index + 1, re.sub(r"\s+#.*$", "", lines[line_index]).rstrip())
+            for line_index in range(index, end)
+        ]
+        services[name] = (index + 1, block)
+    return services, section_index + 1
+
+
+def _compose_healthcheck_findings(tools: ToolManager, files: list[str]) -> list[Finding]:
+    findings = []
+    compose_names = {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+    for path in files:
+        if Path(path).name not in compose_names:
+            continue
+        content = tools.read_text(path, max_bytes=256_000)
+        services, _section_line = _compose_service_blocks(content)
+        for owner, (_owner_line, owner_block) in services.items():
+            for position, (line_number, line) in enumerate(owner_block):
+                condition = re.match(r"^\s*condition\s*:\s*service_healthy\b", line)
+                if not condition:
+                    continue
+                condition_indent = len(line) - len(line.lstrip())
+                dependency = None
+                for _prior_number, prior_line in reversed(owner_block[:position]):
+                    prior_match = re.match(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*$", prior_line)
+                    if prior_match and len(prior_match.group(1)) == condition_indent - 2:
+                        dependency = prior_match.group(2)
+                        break
+                target = services.get(dependency or "")
+                if target is None:
+                    continue
+                target_line, target_block = target
+                has_declared_healthcheck = any(
+                    re.match(r"^\s+healthcheck\s*:", target_line_text)
+                    for _number, target_line_text in target_block[1:]
+                )
+                if has_declared_healthcheck:
+                    continue
+                target_context = next(
+                    (
+                        f"{number}: {line_text.strip()}"
+                        for number, line_text in target_block[1:]
+                        if re.match(r"^\s+image\s*:", line_text)
+                    ),
+                    f"{target_line}: service {dependency}",
+                )
+                findings.append(Finding(
+                    category="docker",
+                    title=f"Compose dependency {dependency} has no declared healthcheck",
+                    explanation=(
+                        f"Service {owner} waits for {dependency} with service_healthy, but the service block "
+                        "does not declare a healthcheck. The image may provide an inherited healthcheck."
+                    ),
+                    evidence=(
+                        Evidence(path, f"{line_number}: {line.strip()}"),
+                        Evidence(path, target_context),
+                    ),
+                    confidence="hypothesis",
+                    root_cause=(
+                        "Whether the image supplies an inherited healthcheck and whether the container becomes "
+                        "healthy cannot be established from the Compose file alone."
+                    ),
+                ))
+    return findings
+
+
+def _compose_log_mismatch_findings(tools: ToolManager, files: list[str]) -> list[Finding]:
+    compose_names = {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+    service_names: set[str] = set()
+    for path in files:
+        if Path(path).name in compose_names:
+            services, _section_line = _compose_service_blocks(
+                tools.read_text(path, max_bytes=256_000)
+            )
+            service_names.update(services)
+    if not service_names:
+        return []
+
+    findings = []
+    for path in files:
+        if Path(path).suffix.lower() not in {".log", ".txt"} or "docker" not in path.casefold():
+            continue
+        content = tools.read_text(path, max_bytes=256_000)
+        for line_number, line in enumerate(content.splitlines(), 1):
+            match = re.match(r"^\s*([A-Za-z0-9_.-]+)-\d+\s*\|", line)
+            if not match:
+                continue
+            logged_service = match.group(1)
+            if logged_service in service_names:
+                continue
+            findings.append(Finding(
+                category="docker",
+                title=f"Docker log service '{logged_service}' is not declared in Compose",
+                explanation=(
+                    "The log prefix does not match a service declared in the inspected Compose file. "
+                    "The log may be stale, or the container may use a custom name or external project."
+                ),
+                evidence=(
+                    Evidence(path, f"{line_number}: {line.strip()[:500]}"),
+                    Evidence("Compose services", ", ".join(sorted(service_names))),
+                ),
+                confidence="hypothesis",
+                root_cause=(
+                    "The log and current Compose service list do not correspond clearly; runtime identity "
+                    "cannot be confirmed without inspecting the running project."
+                ),
+            ))
+            break
+    return findings
+
+
 class ProjectAnalyzer:
     def __init__(self, tools: ToolManager):
         self.tools = tools
@@ -162,6 +307,9 @@ class DiagnosticEngine:
         )
         findings: list[Finding] = []
         proposals: list[FixProposal] = []
+        compose_files = tools.list_files(max_files=500)
+        findings.extend(_compose_healthcheck_findings(tools, compose_files))
+        findings.extend(_compose_log_mismatch_findings(tools, compose_files))
 
         for name, error in (
             ("pyproject.toml", project_metadata.get("pyproject_error")),
