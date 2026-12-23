@@ -208,6 +208,71 @@ def test_ai_patch_applies_only_with_explicit_opt_in_and_verifies_approved_comman
     assert calls == ["python -m pytest"]
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_verified_patch_report_separates_resolved_symptom_from_unverified_hypothesis(
+    tmp_path, monkeypatch, newline
+):
+    source = tmp_path / "app.py"
+    source.write_bytes(f"def calculate(a, b):{newline}    return a - b{newline}".encode())
+    (tmp_path / "test_app.py").write_text(
+        "import unittest\nfrom app import calculate\n\n"
+        "class TestCalculate(unittest.TestCase):\n"
+        "    def test_adds(self):\n"
+        "        self.assertEqual(calculate(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+    outputs = iter([
+        (1, "", "FAILED tests/test_app.py::TestCalculate::test_adds"),
+        (0, "Ran 1 test; OK", ""),
+    ])
+    monkeypatch.setattr(ToolManager, "run", lambda _tools, _command: next(outputs))
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall("run_check", {"command": "python -m unittest"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "report_hypothesis",
+            {
+                "category": "test",
+                "title": "Automated test failure",
+                "explanation": "The subtraction operator may cause the observed test failure.",
+                "root_cause": "The return operator is a likely root cause, but causality is not proven by the test result alone.",
+                "evidence_tools": ["read_file", "run_check"],
+            },
+        ),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "def calculate(a, b):\n    return a - b",
+                "new_text": "def calculate(a, b):\n    return a + b",
+                "rationale": "The approved unittest expects addition.",
+            },
+        ),)),
+        AgentTurn(text="The approved unittest passes after the focused change."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path), provider, apply_ai_fixes=True, max_attempts=1
+    ).run(commands=["python -m unittest"])
+    output = format_report(report, "")
+
+    assert "Automated test failure" in report.resolved_findings
+    assert any(
+        item == "Unverified model root-cause hypothesis: test: Automated test failure"
+        for item in report.unresolved
+    )
+    assert "- test: Automated test failure" not in output
+    assert "[verified symptom resolved] Automated test failure" in output
+    assert "Verified resolved:\n- Observed symptom resolved: Automated test failure" in output
+    assert (
+        "AI patch remains applied: app.py "
+        "(approved checks passed; relevance is shown per finding)"
+    ) in output
+    assert "None (read-only" not in output
+    assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
+    assert source.read_bytes() == f"def calculate(a, b):{newline}    return a + b{newline}".encode()
+
+
 def test_ai_patch_verification_failure_rolls_back_agent_change(tmp_path, monkeypatch):
     target = tmp_path / "app.py"
     original = "value = 1\n"
@@ -237,12 +302,56 @@ def test_ai_patch_verification_failure_rolls_back_agent_change(tmp_path, monkeyp
         provider,
         apply_ai_fixes=True,
     ).run(commands=["python -m pytest"])
+    output = format_report(report, "")
 
     assert target.read_text(encoding="utf-8") == original
     assert report.ai_changes[0].status == "rolled_back"
     assert report.rollback_results[0].status == "rolled_back"
     assert report.verifications and not report.verifications[0].resolved
+    assert not report.resolved_findings
+    assert "AI patch applied, then rolled back: app.py" in output
+    assert "None (read-only" not in output
     assert calls == ["python -m pytest", "python -m pytest"]
+
+
+def test_rollback_clears_finding_resolution_when_any_latest_check_fails(tmp_path, monkeypatch):
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    outputs = iter([
+        (1, "", "FAILED tests/test_app.py::test_value"),
+        (0, "1 passed", ""),
+        (1, "", "dependency check still failing"),
+        (0, "1 passed", ""),
+        (1, "", "dependency check still failing"),
+    ])
+    monkeypatch.setattr(ToolManager, "run", lambda _tools, _command: next(outputs))
+    provider = ScriptedLiveProvider([
+        AgentTurn(tool_calls=(ToolCall(
+            "run_check", {"command": "python -m unittest"}
+        ),)),
+        AgentTurn(tool_calls=(ToolCall("read_file", {"path": "app.py"}),)),
+        AgentTurn(tool_calls=(ToolCall(
+            "prepare_code_change",
+            {
+                "file_path": "app.py",
+                "old_text": "value = 1",
+                "new_text": "value = 2",
+                "rationale": "Attempt the focused correction.",
+            },
+        ),)),
+        AgentTurn(text="The approved test result will determine whether to retain the patch."),
+    ])
+
+    report, _ = Agent(
+        str(tmp_path),
+        provider,
+        apply_ai_fixes=True,
+        max_attempts=2,
+    ).run(commands=["python -m unittest", "pip check"])
+
+    assert "Automated test failure" not in report.resolved_findings
+    assert report.ai_changes[0].status == "rolled_back"
+    assert target.read_text(encoding="utf-8") == "value = 1\n"
 
 
 def test_ai_patch_mode_without_command_never_runs_project_commands(tmp_path, monkeypatch):
@@ -384,7 +493,11 @@ def test_model_hypothesis_with_successful_compose_config_remains_unresolved(tmp_
         "Successful tool result: inspect_compose",
         "Successful tool result: run_check",
     ]
-    assert any("Database healthcheck may be unavailable" in item for item in report.unresolved)
+    assert any(
+        "Unverified model root-cause hypothesis: docker: Database healthcheck may be unavailable"
+        == item
+        for item in report.unresolved
+    )
     assert any("does not start containers or verify service health" in item for item in report.limitations)
     assert "Model hypotheses (not independently verified)" in output
     assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
@@ -406,7 +519,10 @@ def test_unstructured_model_health_hypothesis_is_not_lost(tmp_path):
 
     assert model_finding.confidence == "hypothesis"
     assert "not recorded using the evidence-linked reporting tool" in model_finding.root_cause
-    assert "other: Unstructured model hypothesis requires review" in report.unresolved
+    assert (
+        "Unverified model root-cause hypothesis: other: Unstructured model hypothesis requires review"
+        in report.unresolved
+    )
 
 
 def test_unstructured_model_summary_saying_no_issue_is_not_misclassified(tmp_path):
@@ -475,7 +591,10 @@ def test_verified_diagnostic_does_not_resolve_same_titled_model_hypothesis(tmp_p
     ).run(commands=["python -m pytest"])
 
     assert "Automated test failure" in report.resolved_findings
-    assert "test: Automated test failure" in report.unresolved
+    assert (
+        "Unverified model root-cause hypothesis: test: Automated test failure"
+        in report.unresolved
+    )
 
 
 def test_live_model_fix_proposal_is_visible_but_never_applied(tmp_path):

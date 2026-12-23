@@ -221,7 +221,10 @@ def format_report(report: Report, provider_summary: str) -> str:
     if not evidence_findings:
         lines.append("- No findings.")
     for finding in evidence_findings:
-        lines.append(f"- [{finding.confidence}] {finding.title}")
+        if finding.title in report.resolved_findings:
+            lines.append(f"- [verified symptom resolved] {finding.title}")
+        else:
+            lines.append(f"- [{finding.confidence}] {finding.title}")
         lines.append(f"  Cause: {finding.root_cause}")
         for evidence in finding.evidence:
             lines.append(f"  Evidence ({evidence.source}): {evidence.detail}")
@@ -264,21 +267,36 @@ def format_report(report: Report, provider_summary: str) -> str:
 
     lines.extend([
         "",
-        "File changes applied:",
+        "File changes:",
     ])
-    if not report.fixes_applied:
-        lines.append("- None (read-only mode or no supported safe fix).")
-    else:
-        for fix in report.fixes_applied:
-            lines.append(f"- {fix}")
-    if report.ai_changes and any(
-        change.status in {"applied", "rolled_back"} for change in report.ai_changes
-    ):
-        lines.extend(
-            f"- AI patch: {change.file_path} ({'applied' if change.status == 'applied' else 'applied, then rolled back'})"
-            for change in report.ai_changes
-            if change.status in {"applied", "rolled_back"}
+    ai_file_changes = [
+        change for change in report.ai_changes
+        if change.status in {"applied", "rolled_back"}
+    ]
+    if not report.fixes_applied and not ai_file_changes:
+        lines.append(
+            "- None (read-only, preview-only, or no supported change was applied)."
         )
+    else:
+        lines.extend(f"- Applied limited fix: {fix}" for fix in report.fixes_applied)
+        latest_checks = {}
+        for verification in report.verifications:
+            latest_checks[verification.command] = verification
+        check_results = list(latest_checks.values())
+        if not check_results:
+            verification_status = "verification not run"
+        elif all(item.resolved for item in check_results):
+            verification_status = "approved checks passed"
+        else:
+            verification_status = "verification unresolved"
+        for change in ai_file_changes:
+            if change.status == "rolled_back":
+                lines.append(f"- AI patch applied, then rolled back: {change.file_path}")
+            else:
+                lines.append(
+                    f"- AI patch remains applied: {change.file_path} "
+                    f"({verification_status}; relevance is shown per finding)"
+                )
 
     lines.extend(["", "AI patch rollback:"])
     if not report.rollback_results:
@@ -329,7 +347,10 @@ def format_report(report: Report, provider_summary: str) -> str:
     lines.extend(["", f"Overall outcome: {outcome}"])
     if report.resolved_findings:
         lines.extend(["", "Verified resolved:"])
-        lines.extend(f"- {title}" for title in report.resolved_findings)
+        lines.extend(
+            f"- Observed symptom resolved: {title}"
+            for title in report.resolved_findings
+        )
 
     if provider_summary and provider_summary != report.agent_summary:
         lines.extend(["", "LLM summary:", provider_summary])

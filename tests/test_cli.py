@@ -172,7 +172,7 @@ def test_terminal_report_distinguishes_unrun_check_proposal_and_unverified_outco
     assert 'run_check({"command": "python -m unittest"}) [failed (exit 1)]' in output
     assert "python -m unittest: failed (exit 1)." in output
     assert "Status: not applied; use --fix" in output
-    assert "File changes applied" in output
+    assert "File changes:" in output
     assert "Overall outcome: UNRESOLVED / NOT VERIFIED" in output
 
 

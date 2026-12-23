@@ -210,10 +210,15 @@ class Agent:
                 self.tools,
                 max_attempts=self.max_attempts,
             ).verify(commands, command_outputs, report.findings)
-            if any(not verification.resolved for verification in report.verifications):
+            latest_verifications = {
+                verification.command: verification
+                for verification in report.verifications
+            }
+            if any(not verification.resolved for verification in latest_verifications.values()):
                 self._reinvestigate_failures(report)
                 if self.apply_ai_fixes:
                     rollback = patch_manager.undo_latest(patch_manager.last_batch_id)
+                    report.resolved_findings.clear()
                     report.rollback_results.extend(
                         PatchRecord(
                             file_path=result.file_path,
@@ -240,11 +245,15 @@ class Agent:
             )
 
         resolved = set(report.resolved_findings)
-        report.unresolved = [
-            f"{finding.category}: {finding.title}"
-            for finding in report.findings
-            if finding.origin == "model" or finding.title not in resolved
-        ]
+        report.unresolved = []
+        for finding in report.findings:
+            if finding.origin == "model":
+                report.unresolved.append(
+                    "Unverified model root-cause hypothesis: "
+                    f"{finding.category}: {finding.title}"
+                )
+            elif finding.title not in resolved:
+                report.unresolved.append(f"{finding.category}: {finding.title}")
         attempted_checks = {
             use.arguments.get("command")
             for use in report.tool_uses
