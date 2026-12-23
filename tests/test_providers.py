@@ -1,4 +1,5 @@
 import json
+import socket
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -468,6 +469,32 @@ def test_provider_retries_transient_connection_reset(monkeypatch):
     turn = GeminiProvider(api_key="test-key").chat([], [], timeout=10)
     assert turn.text == "ready"
     assert len(calls) == 2
+
+
+def test_provider_retries_timeout_within_remaining_request_budget(monkeypatch):
+    clock = [0.0]
+    calls = []
+    delays = []
+
+    def fake_urlopen(_request, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise socket.timeout("temporary timeout")
+        return FakeResponse({"candidates": [{"content": {"parts": [{"text": "ready"}]}}]})
+
+    def fake_sleep(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("devfix_agent.providers.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("devfix_agent.providers.time.sleep", fake_sleep)
+    turn = GeminiProvider(api_key="test-key").chat([], [], timeout=5)
+
+    assert turn.text == "ready"
+    assert len(calls) == 2
+    assert delays == [0.5]
+    assert calls == [5, 4.5]
 
 
 def test_retry_after_beyond_total_timeout_does_not_retry(monkeypatch):
